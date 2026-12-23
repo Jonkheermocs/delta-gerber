@@ -1,0 +1,2620 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gerber Viewer — DeltaProto</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+    <style>
+        /* ===== DeltaProto Design Tokens ===== */
+        :root {
+            --bg: #f2f2f2;
+            --bg-card: #ffffff;
+            --bg-input: #ffffff;
+            /* The layer canvas is KiCad's board background in both themes: the layer palette
+               (LayerPalette) is KiCad's, and its silkscreen, mask and outline pastels are
+               1.0–1.5:1 against a light grey. The chrome around it follows the theme. */
+            --bg-viewer: #001023;
+            --fg: #262626;
+            --fg-muted: #595959;
+            --fg-faint: #999;
+            --border: #bfbfbf;
+            --border-subtle: #d9d9d9;
+            --primary: #2e84cc;
+            --primary-hover: #2574b8;
+            --primary-fg: #ffffff;
+            --accent-red: #d82a30;
+            --ring: #2e84cc;
+            --item-bg: #f5f5f5;
+            --item-hover: #ebebeb;
+            --tab-active-bg: #ffffff;
+            --tooltip-bg: #ffffff;
+            --tooltip-border: #d9d9d9;
+            --tooltip-shadow: rgba(0,0,0,0.1);
+            --drag-tint: rgba(46,132,204,0.08);
+            --loading-bg: rgba(255,255,255,0.95);
+            /* KiCad's grid grey (LAYER_GRID, #848484) over the navy canvas: the canvas is the same
+               in both themes, so the grid must be too — a dark line at 4 % vanished on it. */
+            --grid-line: rgba(132,132,132,0.5);
+            --checkbox-accent: #2e84cc;
+            --progress-from: #2e84cc;
+            --progress-to: #5ba3dd;
+            --spinner-track: #d9d9d9;
+        }
+        .dark {
+            --bg: #1a1a1a;
+            --bg-card: #1f1f1f;
+            --bg-input: #2a2a2a;
+            --bg-viewer: #001023;
+            --fg: #d9d9d9;
+            --fg-muted: #8c8c8c;
+            --fg-faint: #666;
+            --border: #404040;
+            --border-subtle: #333;
+            --primary: #2e84cc;
+            --primary-hover: #3a93dd;
+            --primary-fg: #ffffff;
+            --accent-red: #d82a30;
+            --ring: #2e84cc;
+            --item-bg: #262626;
+            --item-hover: #333;
+            --tab-active-bg: #141414;
+            --tooltip-bg: #1f1f1f;
+            --tooltip-border: #404040;
+            --tooltip-shadow: rgba(0,0,0,0.5);
+            --drag-tint: rgba(46,132,204,0.1);
+            --loading-bg: rgba(31,31,31,0.95);
+            --grid-line: rgba(132,132,132,0.5);
+            --checkbox-accent: #2e84cc;
+            --progress-from: #2e84cc;
+            --progress-to: #5ba3dd;
+            --spinner-track: #404040;
+        }
+
+        /* ===== Base ===== */
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: var(--bg); color: var(--fg); height: 100vh; height: 100dvh;
+            display: flex; flex-direction: column; transition: background 0.2s, color 0.2s;
+        }
+
+        /* ===== Scrollbar ===== */
+        * { scrollbar-color: var(--border) transparent; scrollbar-width: thin; }
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: var(--fg-muted); }
+
+        /* ===== Header ===== */
+        header {
+            background: var(--bg-card); padding: 10px 20px; display: flex;
+            align-items: center; gap: 16px; border-bottom: 1px solid var(--border);
+            height: 56px;
+        }
+        .header-brand { display: flex; align-items: center; gap: 10px; text-decoration: none; }
+        .header-brand svg { height: 32px; width: 32px; flex-shrink: 0; }
+        header h1 { font-size: 1.125rem; font-weight: 600; color: var(--fg); }
+        header h1 span { color: var(--fg-muted); font-weight: 400; }
+        .upload-btn {
+            background: var(--primary); color: var(--primary-fg); border: none; padding: 7px 16px;
+            border-radius: 8px; cursor: pointer; font-size: 0.875rem; font-weight: 500;
+            transition: background 0.15s; font-family: inherit;
+        }
+        .upload-btn:hover { background: var(--primary-hover); }
+        #file-input { display: none; }
+        .example-btn {
+            background: none; color: var(--primary); border: none; padding: 7px 4px;
+            cursor: pointer; font-size: 0.875rem; font-weight: 500; font-family: inherit;
+            text-decoration: underline; text-underline-offset: 2px;
+            transition: color 0.15s;
+        }
+        .example-btn:hover { color: var(--primary-hover); }
+        .theme-toggle {
+            background: none; border: 1px solid var(--border); width: 36px; height: 36px;
+            border-radius: 8px; cursor: pointer; display: flex; align-items: center;
+            justify-content: center; color: var(--fg-muted); transition: background 0.15s, color 0.15s;
+            flex-shrink: 0; text-decoration: none;
+        }
+        .theme-toggle:hover { background: var(--item-hover); color: var(--fg); }
+        /* The running library version, filled in by the server; hidden if it can't tell. */
+        .app-version {
+            margin-left: auto; font-size: 0.75rem; color: var(--fg-faint);
+            font-variant-numeric: tabular-nums; white-space: nowrap;
+        }
+        /* Zoom controls float over the artwork, in the viewer's top-right corner. */
+        .zoom-controls {
+            position: absolute; top: 10px; right: 12px; z-index: 2;
+            display: flex; gap: 4px; align-items: center;
+        }
+        .zoom-btn {
+            background: var(--bg-input); color: var(--fg); border: 1px solid var(--border);
+            width: 30px; height: 30px; border-radius: 8px; cursor: pointer; font-size: 1rem;
+            display: flex; align-items: center; justify-content: center;
+            transition: background 0.15s; font-family: inherit;
+        }
+        .zoom-btn:hover { background: var(--item-hover); }
+        .zoom-level {
+            background: var(--bg-input); border: 1px solid var(--border); padding: 6px 8px;
+            border-radius: 8px; font-size: 0.75rem; min-width: 52px; text-align: center;
+            color: var(--fg-muted); font-variant-numeric: tabular-nums;
+        }
+
+        .renderer-toggle {
+            display: flex; background: var(--bg-input); border: 1px solid var(--border);
+            border-radius: 8px; overflow: hidden; margin-right: 4px;
+        }
+        .renderer-toggle button {
+            background: none; border: 0; color: var(--fg-muted); padding: 0 9px; height: 28px;
+            font: inherit; font-size: 0.75rem; cursor: pointer;
+        }
+        .renderer-toggle button[aria-pressed="true"] { background: #2b7fd0; color: #fff; }
+        .renderer-toggle button:disabled { opacity: 0.45; cursor: default; }
+
+        /* ===== Layout ===== */
+        .main-container { display: flex; flex: 1; overflow: hidden; }
+        .sidebar {
+            width: 280px; flex-shrink: 0; background: var(--bg-card);
+            border-right: 1px solid var(--border);
+            padding: 16px; display: flex; flex-direction: column; gap: 8px; min-height: 0;
+        }
+        .sidebar-head { flex-shrink: 0; }
+        .layers-heading { display: flex; align-items: center; gap: 8px; }
+        .layer-count { color: var(--fg-faint); font-weight: 400; }
+        .layer-count:empty { display: none; }
+        .sheet-grip, .sheet-chevron { display: none; }
+        .sidebar-body {
+            flex: 1; min-height: 0; overflow-y: auto;
+            display: flex; flex-direction: column; gap: 16px;
+        }
+        .sidebar-resizer {
+            width: 5px; flex-shrink: 0; cursor: col-resize; background: transparent;
+            transition: background 0.15s; margin-left: -3px; z-index: 10; position: relative;
+        }
+        .sidebar-resizer:hover, .sidebar-resizer.dragging { background: var(--primary); }
+        body.resizing-sidebar { cursor: col-resize; user-select: none; }
+        body.resizing-sidebar * { cursor: col-resize !important; }
+        .sidebar h2 {
+            font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.5px;
+            color: var(--fg-muted); margin-bottom: 4px; font-weight: 600;
+        }
+
+        /* ===== View Tabs ===== */
+        .view-tabs {
+            display: flex; gap: 2px; padding: 8px 16px; background: var(--bg-card);
+            border-bottom: 1px solid var(--border);
+        }
+        .view-tab {
+            background: transparent; color: var(--fg-muted); border: none; padding: 8px 16px;
+            border-radius: 8px 8px 0 0; cursor: pointer; font-size: 0.8125rem;
+            transition: background 0.15s, color 0.15s; font-family: inherit; font-weight: 500;
+            display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+        }
+        .view-tab:hover { background: var(--item-hover); color: var(--fg); }
+        .view-tab.active { background: var(--tab-active-bg); color: var(--primary); font-weight: 600; }
+        .view-tab:disabled { cursor: not-allowed; opacity: 0.4; }
+        .view-tab svg { width: 14px; height: 14px; flex-shrink: 0; }
+        /* Warnings tab: amber when there are findings, so it reads as "attention" not "error". */
+        .view-tab.has-warnings { color: #b45309; }
+        .view-tab.has-warnings.active { color: #b45309; }
+        .view-tab.has-warnings::before { content: '⚠ '; }
+        /* Paste row under the tabs, shown with the realistic views: paste on/off, as a stencil,
+           and how opaque. */
+        .paste-controls {
+            display: flex; align-items: center; gap: 18px; padding: 6px 16px;
+            background: var(--bg-card); border-bottom: 1px solid var(--border);
+            font-size: 0.8125rem; color: var(--fg-muted);
+        }
+        .paste-opt { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+        .paste-opt input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--checkbox-accent); margin: 0; }
+        .paste-opt input[type="range"] { width: 120px; accent-color: var(--primary); margin: 0; }
+        .paste-controls.unavailable .paste-opt { opacity: 0.4; cursor: not-allowed; }
+        /* Soldermask color swatches — pick the realistic view's mask color. */
+        .soldermask-swatches {
+            display: inline-flex; align-items: center; gap: 5px;
+            margin-left: 6px; padding-left: 12px; border-left: 1px solid var(--border);
+        }
+        .sm-swatch {
+            width: 16px; height: 16px; padding: 0; border-radius: 4px; cursor: pointer;
+            border: 1px solid rgba(0,0,0,0.25); box-sizing: border-box;
+            transition: transform 0.08s ease, box-shadow 0.08s ease;
+        }
+        .sm-swatch:hover { transform: scale(1.15); }
+        .sm-swatch.active { box-shadow: 0 0 0 2px var(--bg-card), 0 0 0 4px var(--ring); }
+        /* Board thickness for the STEP export — the one number no Gerber file carries. */
+        .step-thickness {
+            display: inline-flex; align-items: center; gap: 4px;
+            margin-left: 6px; padding-left: 12px; border-left: 1px solid var(--border);
+            font-size: 0.6875rem; color: var(--fg-muted);
+        }
+        .step-thickness input {
+            background: var(--bg-input); color: var(--fg); border: 1px solid var(--border);
+            border-radius: 6px; padding: 3px 4px; font-size: 0.6875rem; width: 52px;
+            font-family: inherit; font-variant-numeric: tabular-nums;
+        }
+        .step-thickness input:focus { outline: 2px solid var(--ring); outline-offset: -1px; }
+        .btn-spinner {
+            width: 14px; height: 14px; border: 2px solid var(--spinner-track);
+            border-top-color: var(--primary); border-radius: 50%;
+            animation: spin 1s linear infinite; display: inline-block; flex-shrink: 0;
+        }
+
+        /* ===== Layer Controls ===== */
+        .layer-type-select {
+            background: var(--bg-input); color: var(--fg-muted); border: 1px solid var(--border);
+            border-radius: 6px; padding: 2px 4px; font-size: 0.6875rem;
+            cursor: pointer; max-width: 100px; font-family: inherit;
+        }
+        .layer-type-select:focus { outline: 2px solid var(--ring); outline-offset: -1px; }
+        .side-btn {
+            background: var(--bg-input); color: var(--fg-muted); border: 1px solid var(--border);
+            padding: 2px 8px; border-radius: 6px; cursor: pointer; font-size: 0.6875rem;
+            transition: background 0.15s, color 0.15s; font-family: inherit; font-weight: 500;
+        }
+        .side-btn:hover, .side-btn.active { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+        .layer-list { display: flex; flex-direction: column; gap: 3px; }
+        .layer-item {
+            display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+            background: var(--item-bg); border-radius: 8px; cursor: pointer;
+            transition: background 0.15s; border: 1px solid transparent;
+        }
+        .layer-item:hover { background: var(--item-hover); border-color: var(--border-subtle); }
+        .layer-item input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--checkbox-accent); }
+        .layer-item .color-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; box-shadow: 0 0 0 1px rgba(0,0,0,0.1); }
+        .layer-item .name {
+            flex: 1; font-size: 0.8125rem; white-space: nowrap;
+            overflow: hidden; display: flex; min-width: 0;
+        }
+        .layer-item .name-start {
+            overflow: hidden; text-overflow: ellipsis;
+            flex: 0 1 auto; min-width: 0;
+        }
+        .layer-item .name-ext { flex-shrink: 0; }
+        .layer-item .name[title] { position: relative; }
+        .layer-item .name:hover::after {
+            content: attr(title); position: absolute; left: 0; top: 100%;
+            background: var(--tooltip-bg); color: var(--fg); padding: 4px 8px; border-radius: 6px;
+            font-size: 0.75rem; white-space: nowrap; z-index: 100;
+            border: 1px solid var(--tooltip-border); box-shadow: 0 4px 12px var(--tooltip-shadow);
+            pointer-events: none;
+        }
+
+        /* ===== Viewer ===== */
+        .viewer-container {
+            flex: 1; position: relative; overflow: hidden; background: var(--bg-viewer);
+            background-image:
+                linear-gradient(var(--grid-line) 1px, transparent 1px),
+                linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+            background-size: 37.795px 37.795px;   /* 10 mm; updateTransform() rescales it */
+        }
+        /* What one grid square means — small, out of the way, never in the pointer's path. */
+        .grid-hint {
+            position: absolute; left: 12px; bottom: 10px; z-index: 1;
+            font-size: 0.6875rem; color: var(--fg-faint); pointer-events: none;
+            font-variant-numeric: tabular-nums;
+        }
+        #svg-container {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; cursor: grab;
+            touch-action: none; user-select: none; -webkit-user-select: none;
+        }
+        #svg-container:active { cursor: grabbing; }
+        /* The WebGL drawing, under the SVG that carries the overlay marker (or, without WebGL, the board). */
+        #gl-canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+        #svg-content { transform-origin: 0 0; }
+        /* An opaque card on top of the grid: the canvas is navy in both themes, and faint,
+           translucent text on it read as part of the grid rather than as an invitation. */
+        .drop-zone {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 2;
+            text-align: center; color: var(--fg-muted);
+            background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px;
+            padding: 36px 48px; box-shadow: 0 4px 12px var(--tooltip-shadow);
+        }
+        .drop-zone svg { width: 80px; height: 80px; margin-bottom: 16px; }
+        .drop-zone p { font-size: 1.1rem; margin-bottom: 8px; color: var(--fg); }
+        .drop-zone small { font-size: 0.85rem; color: var(--fg-muted); }
+        .drag-over { background: var(--drag-tint) !important; }
+        .loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 3;
+            text-align: center; background: var(--loading-bg); padding: 32px 48px;
+            border-radius: 12px; box-shadow: 0 8px 32px rgba(0,0,0,0.15); border: 1px solid var(--border);
+        }
+        .spinner {
+            width: 48px; height: 48px; border: 3px solid var(--spinner-track);
+            border-top-color: var(--primary); border-radius: 50%;
+            animation: spin 1s linear infinite; margin: 0 auto;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .loading-text { margin-top: 16px; font-size: 1rem; color: var(--fg); }
+        .loading-status { margin-top: 8px; font-size: 0.8125rem; color: var(--fg-muted); min-height: 20px; }
+        .progress-bar { width: 200px; height: 4px; background: var(--spinner-track); border-radius: 2px; margin: 16px auto 0; overflow: hidden; }
+        .progress-bar-fill { height: 100%; background: linear-gradient(90deg, var(--progress-from), var(--progress-to)); border-radius: 2px; transition: width 0.3s ease; width: 0%; }
+        .progress-bar-indeterminate .progress-bar-fill { width: 30%; animation: indeterminate 1.5s ease-in-out infinite; }
+        @keyframes indeterminate { 0% { transform: translateX(-100%); } 100% { transform: translateX(400%); } }
+        .hidden { display: none !important; }
+        .no-layers { color: var(--fg-faint); font-size: 0.8125rem; padding: 20px; text-align: center; }
+        .recent-item {
+            display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+            background: var(--item-bg); border-radius: 8px; cursor: pointer;
+            transition: background 0.15s; font-size: 0.8125rem;
+        }
+        .recent-item:hover { background: var(--item-hover); }
+        .recent-item .date { color: var(--fg-faint); font-size: 0.6875rem; margin-left: auto; }
+
+        /* ===== Centroid Panel ===== */
+        #centroid-panel { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
+        .centroid-toolbar {
+            background: var(--bg-card); border-bottom: 1px solid var(--border);
+            padding: 10px 16px; display: flex; align-items: center; gap: 10px; flex-shrink: 0;
+        }
+        .centroid-search {
+            flex: 1; max-width: 280px; background: var(--bg-input); border: 1px solid var(--border);
+            border-radius: 6px; padding: 6px 10px; font-size: 0.8125rem; color: var(--fg); font-family: inherit;
+        }
+        .centroid-search:focus { outline: 2px solid var(--ring); outline-offset: -1px; }
+        .centroid-toolbar-count { font-size: 0.8125rem; color: var(--fg-muted); }
+        .centroid-toolbar-export {
+            background: var(--bg-input); color: var(--fg); border: 1px solid var(--border);
+            padding: 6px 14px; border-radius: 6px; cursor: pointer; font-size: 0.8125rem;
+            font-family: inherit; font-weight: 500; transition: background 0.15s;
+        }
+        .centroid-toolbar-export:hover { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+        .centroid-table-wrap { flex: 1; overflow: auto; }
+        .centroid-table { width: 100%; border-collapse: collapse; font-size: 0.8125rem; }
+        .centroid-table thead th {
+            position: sticky; top: 0; background: var(--bg-card); border-bottom: 1px solid var(--border);
+            padding: 8px 12px; text-align: left; font-weight: 600; color: var(--fg-muted);
+            white-space: nowrap; cursor: pointer; user-select: none;
+        }
+        .centroid-table thead th:hover { color: var(--fg); background: var(--item-hover); }
+        .centroid-table thead th.sorted-asc::after  { content: ' ▲'; font-size: 0.625rem; }
+        .centroid-table thead th.sorted-desc::after { content: ' ▼'; font-size: 0.625rem; }
+        .centroid-table tbody tr { border-bottom: 1px solid var(--border-subtle); }
+        .centroid-table tbody tr:hover { background: var(--item-hover); }
+        .centroid-table tbody td { padding: 7px 12px; }
+        .centroid-refdes-pill {
+            display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 0.75rem; font-weight: 600;
+        }
+        .centroid-refdes-pill.side-top    { background: rgba(106,174,214,0.18); color: #6aaed6; }
+        .centroid-refdes-pill.side-bottom { background: rgba(232,150,84,0.18);  color: #e89654; }
+        .centroid-num { color: var(--fg-faint); font-size: 0.75rem; }
+
+        /* ===== PCB Information Panel ===== */
+        #pcbinfo-panel { flex: 1; display: flex; flex-direction: column; overflow: auto; background: var(--bg); padding: 16px 20px; }
+        .pcbinfo-intro { font-size: 0.8125rem; color: var(--fg-muted); margin-bottom: 16px; max-width: 62ch; }
+        .pcbinfo-section { margin-bottom: 24px; }
+        .pcbinfo-section h3 {
+            font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em;
+            color: var(--fg-muted); margin: 0 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--border);
+        }
+        /* Auto-fitting columns: the summary reads as one list on a narrow pane, several on a wide one. */
+        .pcbinfo-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 2px 24px; }
+        /* Free-text values (tool names, timestamps) need room the numeric ones do not. */
+        .pcbinfo-section.wide .pcbinfo-grid { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); }
+        .pcbinfo-section.wide .pcbinfo-val { text-align: left; font-weight: 500; }
+        .pcbinfo-item {
+            display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+            padding: 7px 0; border-bottom: 1px solid var(--border-subtle);
+        }
+        .pcbinfo-key { font-size: 0.8125rem; color: var(--fg-muted); }
+        .pcbinfo-val { font-size: 0.8125rem; color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
+        .pcbinfo-val.absent { color: var(--fg-faint); font-weight: 400; }
+        .pcbinfo-unit { font-weight: 400; color: var(--fg-muted); margin-left: 3px; }
+
+        .pcbinfo-table-wrap { overflow-x: auto; }
+        .pcbinfo-table { width: 100%; border-collapse: collapse; font-size: 0.8125rem; white-space: nowrap; }
+        .beta {
+            display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 3px;
+            font-size: 10px; font-weight: 600; letter-spacing: 0.04em; vertical-align: middle;
+            background: #b45309; color: #fff;
+        }
+        .pcbinfo-table thead th {
+            background: var(--bg-card); border-bottom: 1px solid var(--border);
+            padding: 8px 12px; text-align: left; font-weight: 600; color: var(--fg-muted);
+        }
+        .pcbinfo-table tbody tr { border-bottom: 1px solid var(--border-subtle); }
+        .pcbinfo-table tbody tr:hover { background: var(--item-hover); }
+        .pcbinfo-table td { padding: 7px 12px; }
+        .pcbinfo-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+        .pcbinfo-table td.absent { color: var(--fg-faint); }
+        .pcbinfo-table tbody tr.dfm-row { cursor: pointer; }
+        .pcbinfo-table tbody tr.dfm-row:hover td:first-child { text-decoration: underline; }
+        /* ===== Warnings Panel ===== */
+        #warnings-panel { flex: 1; display: flex; flex-direction: column; overflow: auto; background: var(--bg); padding: 16px 20px; }
+        .warnings-intro { font-size: 0.8125rem; color: var(--fg-muted); margin-bottom: 14px; }
+        .warnings-file { margin-bottom: 18px; }
+        .warnings-file-name {
+            font-size: 0.8125rem; font-weight: 600; color: var(--fg);
+            display: flex; align-items: center; gap: 8px; margin-bottom: 6px;
+        }
+        .warnings-file-count {
+            font-size: 0.6875rem; font-weight: 500; color: #b45309;
+            background: rgba(180,83,9,0.12); border-radius: 10px; padding: 1px 8px;
+        }
+        .warnings-list { list-style: none; margin: 0; padding: 0; }
+        .warnings-list li {
+            font-size: 0.8125rem; color: var(--fg); line-height: 1.45;
+            padding: 7px 12px 7px 28px; position: relative;
+            border-left: 3px solid #f59e0b; background: var(--item-hover);
+            border-radius: 4px; margin-bottom: 5px;
+        }
+        .warnings-list li::before {
+            content: '⚠'; color: #f59e0b; position: absolute; left: 9px; top: 7px; font-size: 0.75rem;
+        }
+
+        /* ===== Phone layout =====
+           The sidebar becomes a sheet docked under the canvas: only its head shows (the grip and
+           the "Layers" row), and tapping or swiping that slides the sheet up over the board. Tabs
+           scroll sideways instead of wrapping, and everything tappable grows to a finger's size.
+           The canvas gets the whole width; the sheet's peek is kept clear of the grid caption. */
+        :root { --sheet-peek: 60px; }
+        @media (max-width: 768px) {
+            header { padding: 8px 12px; gap: 8px; height: 52px; }
+            .app-version { display: none; }
+            .upload-btn { padding: 9px 12px; white-space: nowrap; }
+            .example-btn { padding: 9px 2px; white-space: nowrap; }
+
+            .main-container { flex-direction: column; position: relative; }
+            .sidebar-resizer { display: none; }
+            .sidebar {
+                position: fixed; left: 0; right: 0; bottom: 0; width: auto !important;
+                height: 72vh; height: 72dvh; z-index: 20;
+                border-right: none; border-top: 1px solid var(--border);
+                border-radius: 14px 14px 0 0; padding: 0 12px 12px;
+                box-shadow: 0 -4px 16px var(--tooltip-shadow);
+                transform: translateY(calc(100% - var(--sheet-peek)));
+                transition: transform 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
+                gap: 0;
+            }
+            .sidebar.open { transform: translateY(0); }
+            .sidebar-head {
+                height: var(--sheet-peek); display: flex; flex-direction: column;
+                justify-content: center; gap: 6px; cursor: pointer; touch-action: none;
+                user-select: none; -webkit-user-select: none;
+            }
+            .sheet-grip {
+                display: block; width: 40px; height: 4px; border-radius: 2px;
+                background: var(--border); margin: 0 auto;
+            }
+            .sheet-chevron {
+                display: block; width: 20px; height: 20px; color: var(--fg-muted); flex-shrink: 0;
+                transition: transform 0.28s;
+            }
+            .sidebar.open .sheet-chevron { transform: rotate(180deg); }
+            .sidebar-body { padding-bottom: 8px; }
+            .layer-item { padding: 10px 10px; }
+            .layer-item .name { font-size: 0.875rem; }
+            .layer-item .name:hover::after { display: none; }
+            .layer-type-select { font-size: 0.8125rem; padding: 6px 4px; max-width: 120px; }
+            .side-btn { padding: 6px 10px; font-size: 0.75rem; }
+
+            .view-tabs {
+                flex-wrap: nowrap; overflow-x: auto; padding: 6px 8px; gap: 2px;
+                scrollbar-width: none; -webkit-overflow-scrolling: touch;
+            }
+            .view-tabs::-webkit-scrollbar { display: none; }
+            .view-tab { white-space: nowrap; flex-shrink: 0; padding: 9px 12px; }
+            .soldermask-swatches { flex-shrink: 0; }
+            .sm-swatch { width: 22px; height: 22px; }
+            .paste-controls { gap: 14px; padding: 6px 10px; flex-wrap: wrap; }
+            .paste-opt input[type="range"] { width: 90px; }
+            .step-thickness { flex-shrink: 0; }
+
+            .zoom-controls { top: 8px; right: 8px; gap: 6px; }
+            .zoom-btn { width: 40px; height: 40px; font-size: 1.25rem; }
+            .zoom-level { padding: 10px 6px; min-width: 56px; }
+            .renderer-toggle button { height: 38px; }
+            .grid-hint { bottom: calc(var(--sheet-peek) + 8px); left: 10px; }
+            .drop-zone { padding: 24px 24px; width: min(86vw, 360px); margin-top: calc(var(--sheet-peek) / -2); }
+            .drop-zone svg { width: 64px; height: 64px; }
+            .loading { padding: 24px 28px; width: min(86vw, 360px); }
+            #centroid-panel, #warnings-panel, #pcbinfo-panel { padding-bottom: calc(var(--sheet-peek) + 16px); }
+        }
+        @media (max-width: 520px) {
+            header h1 { display: none; }
+        }
+    </style>
+<script src="boards.js"></script>
+<script src="demo.js"></script>
+</head>
+<body class="dark">
+    <header>
+        <a class="header-brand" href="https://deltaproto.com/opensource-gerber-viewer" target="_blank" title="DeltaProto">
+            <svg viewBox="0 0 1112 1112" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <rect x="97.836" y="0.93" width="915.819" height="1110.141" fill="#d82a30" rx="81.819" ry="81.819"/>
+                <rect x="424.184" y="106.923" width="138.535" height="506.722" fill="#fff"/>
+                <rect x="549.238" y="496.96" width="138.535" height="506.722" fill="#fff"/>
+                <ellipse cx="283.789" cy="555.93" rx="280.325" ry="277.536" fill="#fff"/>
+                <ellipse cx="827.238" cy="556.465" rx="280.325" ry="277.536" fill="#fff"/>
+                <path d="M 814 418 C 752.2 424.2 702.5 469.4 690.3 530.7 C 687.9 542.8 687.9 569.1 690.3 581.3 C 701.8 638.9 744.5 681.2 802.5 692.6 C 814.5 695 838.2 695 850.6 692.7 C 879.5 687.4 903 675 924.1 654 C 951.5 626.6 965 594.4 965 556 C 965 527.6 957.2 502 941.2 478.1 C 934.2 467.6 916.3 449.4 905.8 442.2 C 879.3 424.1 844.8 415 814 418 Z" fill="#d82a30"/>
+                <path d="M 272.2 418.1 C 227.7 422.4 188.3 447.7 164.9 487 C 155.6 502.7 149 523.7 147 544.2 C 143.1 583.8 158.1 624.8 187 653.8 C 206.6 673.4 230.4 686.2 258.3 692.2 C 272.8 695.2 297.2 695.2 311.7 692.2 C 361.9 681.5 400.6 647.3 416.5 599.7 C 421.5 584.7 423.4 572.9 423.4 556 C 423.4 519.2 410.6 487.3 385.2 460.9 C 360.9 435.5 331.6 421.3 297 418.1 C 284.4 416.9 284.3 416.9 272.2 418.1 Z" fill="#d82a30"/>
+            </svg>
+            <h1>Gerber Viewer</h1>
+        </a>
+        <label class="upload-btn">
+            <input type="file" id="file-input" accept=".zip">
+            Open ZIP File
+        </label>
+        <button class="example-btn" onclick="loadExample()" title="Load the ST NUCLEO-L031K6 example project">Try Example</button>
+        <span class="app-version" id="app-version" title="Delta Gerber version">__APP_VERSION__</span>
+        <button class="theme-toggle" id="theme-toggle" title="Toggle light/dark mode" onclick="toggleTheme()">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="4" id="theme-icon-sun-parts"/>
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" id="theme-icon-rays"/>
+            </svg>
+        </button>
+        <a class="theme-toggle" href="https://github.com/Delta-Proto/delta-gerber" target="_blank"
+           rel="noopener" title="Delta Gerber on GitHub" aria-label="Delta Gerber on GitHub">
+            <svg width="18" height="18" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38
+                    0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01
+                    1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95
+                    0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0
+                    1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87
+                    3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16
+                    8c0-4.42-3.58-8-8-8z"/>
+            </svg>
+        </a>
+    </header>
+
+    <div class="main-container">
+        <aside class="sidebar" id="sidebar">
+            <!-- On a phone the sidebar is a sheet docked under the canvas: this head is the part
+                 that stays visible, and tapping or swiping it slides the rest up over the board. -->
+            <div class="sidebar-head" id="sidebar-head" aria-expanded="false">
+                <div class="sheet-grip" aria-hidden="true"></div>
+                <div class="layers-heading">
+                    <input type="checkbox" id="select-all-layers" onclick="toggleAllLayers()"
+                        style="width:16px; height:16px; accent-color:var(--checkbox-accent);">
+                    <h2 style="margin-bottom:0;">Layers <span class="layer-count" id="layer-count"></span></h2>
+                    <div style="display:flex; gap:4px; margin-left:auto;">
+                        <button class="side-btn" id="side-top" onclick="selectSide('top')" title="Show top layers only">Top</button>
+                        <button class="side-btn" id="side-bottom" onclick="selectSide('bottom')" title="Show bottom layers only">Bot</button>
+                    </div>
+                    <svg class="sheet-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 15 12 9 18 15"/></svg>
+                </div>
+            </div>
+            <div class="sidebar-body">
+                <div class="layer-list" id="layer-list">
+                    <div class="no-layers">No layers loaded</div>
+                </div>
+                <div id="recent-section" class="hidden">
+                    <div style="display:flex; align-items:center; justify-content:space-between;">
+                        <h2 style="margin-bottom:0;">Recent</h2>
+                        <button onclick="clearRecentProjects()" style="background:none; border:none; color:#666; font-size:0.75rem; cursor:pointer; padding:2px 6px;" title="Clear recent projects">clear</button>
+                    </div>
+                    <div id="recent-list"></div>
+                </div>
+            </div>
+        </aside>
+        <div class="sidebar-resizer" id="sidebar-resizer" title="Drag to resize"></div>
+
+        <div style="flex:1; display:flex; flex-direction:column; overflow:hidden; min-width:0;">
+            <div class="view-tabs" id="view-tabs" style="display:none;">
+                <button class="view-tab active" data-view="layers" onclick="switchView('layers')">All Layers</button>
+                <button class="view-tab" data-view="top" onclick="switchView('top')">Board Top</button>
+                <button class="view-tab" data-view="bottom" onclick="switchView('bottom')">Board Bottom</button>
+                <button class="view-tab" id="centroid-tab" data-view="centroid" onclick="switchView('centroid')" disabled style="opacity:0.4">Centroid</button>
+                <button class="view-tab" id="warnings-tab" data-view="warnings" onclick="switchView('warnings')" disabled style="opacity:0.4">Warnings</button>
+                <button class="view-tab" id="pcbinfo-tab" data-view="pcbinfo" onclick="switchView('pcbinfo')" disabled style="opacity:0.4">PCB Information</button>
+                <span class="soldermask-swatches" id="soldermask-swatches" title="Soldermask color (realistic view)">
+                    <button class="sm-swatch active" data-color="green"  style="background:#008635" onclick="setSoldermask('green')"  title="Green"></button>
+                    <button class="sm-swatch"        data-color="purple" style="background:#ac13a6" onclick="setSoldermask('purple')" title="Purple"></button>
+                    <button class="sm-swatch"        data-color="red"    style="background:#bf0100" onclick="setSoldermask('red')"    title="Red"></button>
+                    <button class="sm-swatch"        data-color="yellow" style="background:#ffaa16" onclick="setSoldermask('yellow')" title="Yellow"></button>
+                    <button class="sm-swatch"        data-color="blue"   style="background:#002d8c" onclick="setSoldermask('blue')"   title="Blue"></button>
+                    <button class="sm-swatch"        data-color="white"  style="background:#f7f9fe" onclick="setSoldermask('white')"  title="White"></button>
+                    <button class="sm-swatch"        data-color="black"  style="background:#0f1010" onclick="setSoldermask('black')"  title="Black"></button>
+                </span>
+                <span style="flex:1"></span>
+                <button class="view-tab" id="png-top-btn" onclick="downloadThumbnail('top')"
+                    title="Download PNG thumbnail of the realistic top view">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                        <polyline points="7 10 12 15 17 10"/>
+                        <line x1="12" y1="15" x2="12" y2="3"/>
+                    </svg>
+                    <span>PNG Top</span>
+                </button>
+                <button class="view-tab" id="png-bot-btn" onclick="downloadThumbnail('bottom')"
+                    title="Download PNG thumbnail of the realistic bottom view">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                        <polyline points="7 10 12 15 17 10"/>
+                        <line x1="12" y1="15" x2="12" y2="3"/>
+                    </svg>
+                    <span>PNG Bottom</span>
+                </button>
+                <span class="step-thickness" title="Finished board thickness for the STEP solid (mm). No Gerber file states it, so it defaults to a standard 1.6 mm board.">
+                    <label for="step-thickness">Thickness</label>
+                    <input type="number" id="step-thickness" value="1.6" min="0.05" max="20" step="0.1">
+                    <span>mm</span>
+                </span>
+                <button class="view-tab" id="step-btn" onclick="downloadStep()"
+                    title="Download the board outline as a STEP (ISO 10303-21) solid">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+                        <polyline points="3.27 6.96 12 12.01 20.73 6.96"/>
+                        <line x1="12" y1="22.08" x2="12" y2="12"/>
+                    </svg>
+                    <span>STEP</span>
+                </button>
+            </div>
+            <div class="paste-controls hidden" id="paste-controls">
+                <label class="paste-opt" id="paste-label" title="Show the solder paste of this side over the board">
+                    <input type="checkbox" id="paste-toggle" onchange="setPasteShown(this.checked)"> Paste
+                </label>
+                <label class="paste-opt" id="stencil-label" title="Show the paste as a stencil: a foil with the apertures cut out">
+                    <input type="checkbox" id="stencil-toggle" onchange="setStencil(this.checked)"> Stencil
+                </label>
+                <label class="paste-opt" title="Opacity of the paste or the stencil">
+                    Opacity <input type="range" id="paste-opacity" min="0" max="100" value="85" oninput="setPasteOpacity(this.value)">
+                </label>
+            </div>
+            <div class="viewer-container" id="viewer-container">
+                <div class="zoom-controls">
+                    <div class="renderer-toggle" id="renderer-toggle" role="group" aria-label="Renderer">
+                        <button type="button" data-renderer="svg" title="Draw with SVG">SVG</button>
+                        <button type="button" data-renderer="webgl" title="Draw with WebGL">WebGL</button>
+                    </div>
+                    <button class="zoom-btn" id="zoom-out" title="Zoom Out">-</button>
+                    <span class="zoom-level" id="zoom-level">100%</span>
+                    <button class="zoom-btn" id="zoom-in" title="Zoom In">+</button>
+                    <button class="zoom-btn" id="zoom-fit" title="Fit to View">&#8644;</button>
+                </div>
+                <div class="grid-hint" id="grid-hint">Grid 10 &times; 10 mm<span id="view-hint"></span></div>
+                <div class="drop-zone" id="drop-zone">
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+                        <path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/>
+                    </svg>
+                    <p>Drop a Gerber ZIP file here</p>
+                    <small>or click "Open ZIP File" above</small>
+                </div>
+                <div class="loading hidden" id="loading">
+                    <div class="spinner"></div>
+                    <div class="loading-text">Processing Gerber files</div>
+                    <div class="loading-status" id="loading-status">Extracting...</div>
+                    <div class="progress-bar progress-bar-indeterminate">
+                        <div class="progress-bar-fill" id="progress-fill"></div>
+                    </div>
+                </div>
+                <div id="svg-container">
+                    <canvas id="gl-canvas" class="hidden"></canvas>
+                    <div id="svg-content"></div>
+                </div>
+            </div>
+            <div id="centroid-panel" class="hidden">
+                <div class="centroid-toolbar">
+                    <input class="centroid-search" id="centroid-search" type="search"
+                        placeholder="Search designator, value…" oninput="filterCentroidTable()">
+                    <span class="centroid-toolbar-count" id="centroid-toolbar-count"></span>
+                    <span style="flex:1"></span>
+                    <button class="centroid-toolbar-export" onclick="exportCentroidCsv()">Export CSV</button>
+                </div>
+                <div class="centroid-table-wrap">
+                    <table class="centroid-table">
+                        <thead>
+                            <tr>
+                                <th data-col="num" onclick="sortCentroidTable('num')">#</th>
+                                <th data-col="refdes" onclick="sortCentroidTable('refdes')">Designator</th>
+                                <th data-col="side" onclick="sortCentroidTable('side')">Side</th>
+                                <th data-col="value" onclick="sortCentroidTable('value')">Value</th>
+                                <th data-col="footprint" onclick="sortCentroidTable('footprint')">Footprint</th>
+                                <th data-col="x" onclick="sortCentroidTable('x')">X (mm)</th>
+                                <th data-col="y" onclick="sortCentroidTable('y')">Y (mm)</th>
+                                <th data-col="rotation" onclick="sortCentroidTable('rotation')">Rotation</th>
+                                <th data-col="mountType" onclick="sortCentroidTable('mountType')">Mount</th>
+                            </tr>
+                        </thead>
+                        <tbody id="centroid-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+            <div id="warnings-panel" class="hidden">
+                <div class="warnings-intro">
+                    Non-fatal issues found while parsing or aligning the layers. The affected geometry
+                    was skipped or adjusted so the rest of the board still renders — review these if
+                    something looks wrong.
+                </div>
+                <div id="warnings-content"></div>
+            </div>
+            <div id="pcbinfo-panel" class="hidden">
+                <div class="pcbinfo-intro">
+                    Everything derived from the Gerber and drill files themselves — no assumptions,
+                    no defaults. Layers are read as you have typed them in the sidebar, so correcting
+                    a layer type here changes what is measured.
+                </div>
+                <div id="pcbinfo-content"></div>
+            </div>
+        </div>
+    </div>
+
+    <script type="text/plain" id="gl-module">__GL_MODULE__</script>
+    <script>
+        // Where the viewer's API lives — the prefix every endpoint below hangs off. The standalone
+        // server answers on /api/gerber; a host application that mounts the API elsewhere sets
+        // window.GERBER_API_BASE before this script runs (deltaproto.com puts it behind a tracked,
+        // rate-limited /api/gerber/public prefix).
+        const API_BASE = window.GERBER_API_BASE || '/api/gerber';
+
+        // The WebGL renderer module: carried by the page itself (getIndexHtml puts it in), or else
+        // the file beside it. A host whose content policy forbids blob: scripts serves the file and
+        // sets window.GERBER_GL_URL. Where it cannot be loaded, or the browser has no WebGL2, the
+        // viewer draws SVG as it always did.
+        function loadGlModule() {
+            const text = document.getElementById('gl-module').textContent;
+            const beside = window.GERBER_GL_URL || './delta-gerber-gl.js';
+            if (window.GERBER_GL_URL || !text.includes('GerberGLViewer')) return import(beside);
+            return import(URL.createObjectURL(new Blob([text], {type: 'text/javascript'})))
+                .catch(() => import(beside));
+        }
+
+        // ===== State =====
+        let layers = [];
+        let projectFiles = [];  // [{name, content, fileType, layerType, color}]
+        let projectName = '';
+        let combinedSvg = '';
+        let realisticTopSvg = null;
+        let realisticBottomSvg = null;
+        let hasTop = false, hasBottom = false;   // which realistic views this set can show
+        let glScene = null;     // the scene being drawn with WebGL, or null when drawing SVG
+        let soloLayer = null;   // index of the layer solo'd by hovering it in the list
+        let currentView = 'layers';
+        let scale = 1, panX = 0, panY = 0, isPanning = false, startX, startY;
+        /** CSS pixels per millimetre at 100% — the SVG is sized in mm, and CSS puts 96 dpi on it. */
+        const PX_PER_MM = 96 / 25.4;
+        /** Backdrop grid pitch in millimetres, as announced by the hint in the viewer's corner. */
+        const GRID_MM = 10;
+        let components = [];  // [{refdes, value, footprint, mountType, x, y, rotation, side}]
+        let warnings = [];    // [{file, messages:[...]}]
+        let pcbInfo = null;   // everything the library derives about the board — see /api/gerber/render
+
+        // Soldermask color options for the realistic view. `mask`/`silk` are the
+        // colors actually rendered (mirrors SoldermaskColor.java); the tab swatch
+        // shows the fab's brighter advertised color. GREEN keeps our darker, more
+        // realistic mask shade rather than the bright swatch green.
+        const SOLDERMASK_COLORS = {
+            green:  { mask: '#004200', silk: '#ffffff' },
+            purple: { mask: '#ac13a6', silk: '#ffffff' },
+            red:    { mask: '#bf0100', silk: '#ffffff' },
+            yellow: { mask: '#ffaa16', silk: '#ffffff' },
+            blue:   { mask: '#002d8c', silk: '#ffffff' },
+            white:  { mask: '#f7f9fe', silk: '#000000' },
+            black:  { mask: '#0f1010', silk: '#ffffff' },
+        };
+        let selectedSoldermask = 'green';
+
+        // DOM refs
+        const fileInput = document.getElementById('file-input');
+        const layerList = document.getElementById('layer-list');
+        const svgContainer = document.getElementById('svg-container');
+        const svgContent = document.getElementById('svg-content');
+        const viewerContainer = document.getElementById('viewer-container');
+        const dropZone = document.getElementById('drop-zone');
+        const loading = document.getElementById('loading');
+        const zoomLevel = document.getElementById('zoom-level');
+
+        // ===== Browser-side file type detection (ported from Java) =====
+        function detectFileType(name, content) {
+            const lower = name.toLowerCase();
+            // Drawings often travel with the Gerbers, and a PDF's binary data can hold any marker below.
+            if (content.startsWith('%PDF') || /\.(pdf|png|jpe?g|zip|docx?|xlsx?|step|stp|dxf|dwg)$/.test(lower)) return 'unknown';
+            const drillExts = ['.drl','.xln','.exc','.ncd','.drd'];
+            if (drillExts.some(e => lower.endsWith(e))) return 'drill';
+            if (lower.endsWith('.txt') && (content.includes('M48') || content.includes('T01C') ||
+                content.includes('METRIC') || content.includes('INCH'))) return 'drill';
+            if (content.includes('M48') || content.includes('T01C')) return 'drill';
+            if (content.includes('%FS') || content.includes('%MO') ||
+                content.includes('G04') || content.includes('%ADD')) return 'gerber';
+            const gerberExts = ['.gbr','.ger','.gtl','.gbl','.gts','.gbs','.gto','.gbo',
+                '.gtp','.gbp','.gm1','.gko','.g1','.g2','.g3','.cmp','.sol','.stc','.sts','.plc','.pls'];
+            if (gerberExts.some(e => lower.endsWith(e))) return 'gerber';
+            return 'unknown';
+        }
+
+
+        // A layer's colour comes back from the server with its classification (LayerPalette):
+        // it follows the layer's type, not its file name, so the dot in the list and the fill in
+        // the SVG are always the same colour and both change when a layer is retyped.
+
+        let commonPrefix = '';
+        function computeCommonPrefix(names) {
+            if (names.length < 2) return '';
+            let p = names[0];
+            for (let i = 1; i < names.length; i++) {
+                let j = 0;
+                while (j < p.length && j < names[i].length && p[j] === names[i][j]) j++;
+                p = p.substring(0, j);
+                if (!p) return '';
+            }
+            return p.length >= 3 ? p : '';
+        }
+
+        function splitFilename(name) {
+            // Ellipsize the shared project prefix first so each unique suffix stays intact.
+            if (commonPrefix && name.length > commonPrefix.length && name.startsWith(commonPrefix)) {
+                const suffix = name.substring(commonPrefix.length);
+                return `<span class="name-start">${commonPrefix}</span><span class="name-ext">${suffix}</span>`;
+            }
+            return `<span class="name-start">${name}</span>`;
+        }
+
+        // ===== Browser-side ZIP extraction =====
+        async function extractZip(arrayBuffer) {
+            const view = new DataView(arrayBuffer);
+            const files = [];
+            let offset = 0;
+            while (offset < view.byteLength - 4) {
+                if (view.getUint32(offset, true) !== 0x04034b50) break;
+                const flags = view.getUint16(offset + 6, true);
+                const method = view.getUint16(offset + 8, true);
+                let compSize = view.getUint32(offset + 18, true);
+                const uncompSize = view.getUint32(offset + 22, true);
+                const nameLen = view.getUint16(offset + 26, true);
+                const extraLen = view.getUint16(offset + 28, true);
+                const name = new TextDecoder().decode(new Uint8Array(arrayBuffer, offset + 30, nameLen));
+                const dataStart = offset + 30 + nameLen + extraLen;
+
+                // Handle data descriptor (bit 3): sizes may be in trailing descriptor
+                const hasDataDesc = (flags & 0x08) !== 0;
+                if (hasDataDesc && compSize === 0) {
+                    // Scan for next local file header or end-of-central-dir signature
+                    let scanPos = dataStart;
+                    while (scanPos < view.byteLength - 4) {
+                        const sig = view.getUint32(scanPos, true);
+                        if (sig === 0x04034b50 || sig === 0x02014b50 || sig === 0x06054b50) break;
+                        // Check for data descriptor signature (optional)
+                        if (sig === 0x08074b50) { compSize = scanPos - dataStart; break; }
+                        scanPos++;
+                    }
+                    if (compSize === 0) compSize = scanPos - dataStart;
+                }
+
+                if (!name.endsWith('/') && !name.includes('__MACOSX') && !name.startsWith('.')) {
+                    const compData = new Uint8Array(arrayBuffer, dataStart, compSize);
+                    let content;
+                    try {
+                        if (method === 0) {
+                            content = compData;
+                        } else if (method === 8) {
+                            const ds = new DecompressionStream('deflate-raw');
+                            const writer = ds.writable.getWriter();
+                            writer.write(compData);
+                            writer.close();
+                            const reader = ds.readable.getReader();
+                            const chunks = [];
+                            while (true) {
+                                const {done, value} = await reader.read();
+                                if (done) break;
+                                chunks.push(value);
+                            }
+                            const total = chunks.reduce((s, c) => s + c.length, 0);
+                            content = new Uint8Array(total);
+                            let pos = 0;
+                            for (const chunk of chunks) { content.set(chunk, pos); pos += chunk.length; }
+                        }
+                        if (content) {
+                            const text = new TextDecoder().decode(content);
+                            const shortName = name.includes('/') ? name.substring(name.lastIndexOf('/') + 1) : name;
+                            if (shortName) files.push({name: shortName, content: text});
+                        }
+                    } catch (e) {
+                        console.warn('Failed to extract', name, e);
+                    }
+                }
+
+                // Advance past data + optional data descriptor
+                offset = dataStart + compSize;
+                if (hasDataDesc) {
+                    if (offset + 4 <= view.byteLength && view.getUint32(offset, true) === 0x08074b50) offset += 16;
+                    else if (offset + 12 <= view.byteLength) offset += 12;
+                }
+            }
+            return files;
+        }
+
+        // ===== IndexedDB persistence =====
+        function openDB() {
+            return new Promise((resolve, reject) => {
+                const req = indexedDB.open('gerber-viewer', 1);
+                req.onupgradeneeded = () => {
+                    const db = req.result;
+                    if (!db.objectStoreNames.contains('projects')) {
+                        db.createObjectStore('projects', {keyPath: 'id', autoIncrement: true});
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function saveProject(name, files) {
+            const db = await openDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction('projects', 'readwrite');
+                const store = tx.objectStore('projects');
+                // Keep only the last 5 projects
+                const getAll = store.getAll();
+                getAll.onsuccess = () => {
+                    const existing = getAll.result.sort((a, b) => b.timestamp - a.timestamp);
+                    // Remove old projects beyond limit
+                    for (let i = 4; i < existing.length; i++) {
+                        store.delete(existing[i].id);
+                    }
+                    // Remove duplicate by name
+                    for (const p of existing) {
+                        if (p.name === name) store.delete(p.id);
+                    }
+                    const record = {name, timestamp: Date.now(), files};
+                    const addReq = store.add(record);
+                    addReq.onsuccess = () => resolve(addReq.result);
+                    addReq.onerror = () => reject(addReq.error);
+                };
+            });
+        }
+
+        async function loadProject(id) {
+            const db = await openDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction('projects', 'readonly');
+                const req = tx.objectStore('projects').get(id);
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function listProjects() {
+            const db = await openDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction('projects', 'readonly');
+                const req = tx.objectStore('projects').getAll();
+                req.onsuccess = () => resolve(req.result.sort((a, b) => b.timestamp - a.timestamp));
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function clearRecentProjects() {
+            const db = await openDB();
+            const tx = db.transaction('projects', 'readwrite');
+            tx.objectStore('projects').clear();
+            document.getElementById('recent-section').classList.add('hidden');
+        }
+
+        // ===== Send files to server for rendering =====
+        /** `options` goes last: a server that does not know it reads the files and stops there. */
+        function buildLayerBody(files, options) {
+            const encoder = new TextEncoder();
+            const parts = [];
+            for (const f of files) {
+                // Projects saved before PDFs were recognised still have them down as Gerber.
+                if (f.fileType === 'unknown' || f.content.startsWith('%PDF')) continue;
+                const contentBytes = encoder.encode(f.content);
+                // Only a type the user chose is sent back; everything else is re-classified, so
+                // a set stored before the classifier improved is not stuck with its old answer.
+                const layerType = f.userTyped && f.layerType ? f.layerType : 'AUTO';
+                const number = f.userTyped && f.layerNumber != null ? f.layerNumber : '';
+                const header = `FILE\t${f.name}\t${f.fileType}\t${layerType}\t${contentBytes.length}\t${number}\n`;
+                parts.push(encoder.encode(header));
+                parts.push(contentBytes);
+                parts.push(encoder.encode('\n'));
+            }
+            if (options) parts.push(encoder.encode('OPTIONS\t' + options.join('\t') + '\n'));
+            return new Blob(parts);
+        }
+
+        async function sendRenderRequest(files) {
+            const gl = rendererChoice === 'webgl' ? await glReady : null;
+            const resp = await fetch(`${API_BASE}/render`, {method: 'POST',
+                body: buildLayerBody(files, [`renderer=${gl ? 'webgl' : 'svg'}`, 'analysis=later'])});
+            if (!resp.ok) throw new Error('Server error: ' + resp.status);
+            const data = await resp.json();
+            if (gl && data.scene) {
+                try {
+                    // A loop, not Uint8Array.from(text, fn): on a 40 MB scene that is 0.2 s against 7.
+                    const text = atob(data.scene);
+                    const bytes = new Uint8Array(text.length);
+                    for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+                    data.scene = gl.parseScene(bytes.buffer);
+                } catch (e) {
+                    console.warn('WebGL scene unreadable, drawing SVG instead', e);
+                    glReady = Promise.resolve(null);
+                    syncRendererToggle();
+                    return sendRenderRequest(files);
+                }
+            }
+            return data;
+        }
+
+        // ===== WebGL drawing =====
+        // The canvas fills the viewer and is redrawn at screen resolution for every pan and zoom.
+        // Pan, zoom, fitting, the grid and the DFM marker all keep working in the SVG's frame: with
+        // WebGL the SVG on top is just an empty one with the same viewBox (see glFrameSvg).
+        const glCanvas = document.getElementById('gl-canvas');
+        let glViewer = null;
+        let glReady = (async () => {
+            try {
+                const {GerberGLViewer, parseScene} = await loadGlModule();
+                // No background: the viewer's own canvas colour and grid show through.
+                glViewer = new GerberGLViewer(glCanvas, {interactive: false, background: null});
+                new ResizeObserver(syncGlView).observe(svgContainer);
+                return {parseScene};
+            } catch (e) {
+                console.warn('WebGL unavailable, drawing SVG instead:', e.message);
+                return null;
+            }
+        })();
+
+        // ===== Board analysis =====
+        // The DFM checks take far longer than the drawing on a dense board, so the board is shown
+        // first and they follow. A server that does not know `analysis=later` answers with the
+        // analysis already in the render response, and nothing more is asked of it.
+        let analysisRun = null;     // the pending request, or null
+
+        async function adoptAnalysis(data) {
+            if (analysisRun) analysisRun.abort();
+            analysisRun = null;
+            pcbInfo = data.pcbInfo || null;
+            dfmMarker = null;
+            if (!('pcbInfo' in data)) {
+                const run = analysisRun = new AbortController();
+                const body = buildLayerBody(projectFiles, ['analysis=only']);
+                fetch(`${API_BASE}/render`, {method: 'POST', body, signal: run.signal})
+                    .then(r => { if (!r.ok) throw new Error('Server error: ' + r.status); return r.json(); })
+                    .then(d => { if (analysisRun === run) pcbInfo = d.pcbInfo || null; })
+                    .catch(e => { if (analysisRun === run) console.error('Board analysis failed:', e); })
+                    .finally(() => {
+                        if (analysisRun !== run) return;    // other files were opened meanwhile
+                        analysisRun = null;
+                        showAnalysis();
+                    });
+            }
+            showAnalysis();
+        }
+        function showAnalysis() {
+            renderPcbInfoTab();
+            if (currentView === 'pcbinfo') refreshPcbInfoPanel();
+        }
+
+        // ===== SVG / WebGL toggle =====
+        let rendererChoice = 'webgl';
+        let drawings = {};          // the current files' render responses, by renderer
+        let rendererBusy = false;
+
+        async function syncRendererToggle() {
+            const available = !!await glReady;
+            if (!available) rendererChoice = 'svg';
+            const shown = combinedSvg ? (glScene ? 'webgl' : 'svg') : rendererChoice;
+            document.querySelectorAll('#renderer-toggle button').forEach(b => {
+                const r = b.dataset.renderer;
+                b.setAttribute('aria-pressed', String(r === (rendererBusy ? rendererChoice : shown)));
+                b.disabled = rendererBusy || (r === 'webgl' && !available);
+            });
+        }
+
+        /** Redraw the open files with the other renderer, keeping the view, pan and zoom. */
+        async function setRenderer(choice) {
+            if (rendererBusy || choice === rendererChoice) return;
+            const previous = rendererChoice;
+            rendererChoice = choice;
+            if (!combinedSvg) { syncRendererToggle(); return; }
+            rendererBusy = true;
+            syncRendererToggle();
+            const from = drawings;
+            try {
+                let data = from[choice];
+                if (!data) {
+                    document.getElementById('loading-status').textContent = `Drawing with ${choice === 'svg' ? 'SVG' : 'WebGL'}...`;
+                    loading.classList.remove('hidden');
+                    data = await sendRenderRequest(projectFiles);
+                    if (data.error) throw new Error(data.error);
+                }
+                // Other files or a retyped layer arrived meanwhile: that drawing is the newer one.
+                if (drawings !== from) return;
+                const drawn = ['layers', 'top', 'bottom'].includes(currentView);
+                const frame = () => svgContent.querySelector('svg')?.getAttribute('viewBox')?.split(' ').map(Number);
+                const a = drawn && frame();
+                adoptDrawing(data, from);
+                if (drawn) {
+                    renderSvg();
+                    if (currentView === 'layers') applyLayerVisibility();
+                    // The two drawings are framed differently; hold the board still on screen.
+                    const b = frame();
+                    if (a && b) {
+                        const k = PX_PER_MM * scale;
+                        panX += (viewFlipped() ? a[0] + a[2] - b[0] - b[2] : b[0] - a[0]) * k;
+                        panY += (a[1] + a[3] - b[1] - b[3]) * k;
+                        updateTransform();
+                    }
+                }
+            } catch (e) {
+                console.error('Switching renderer failed:', e);
+                rendererChoice = previous;
+            } finally {
+                loading.classList.add('hidden');
+                rendererBusy = false;
+                syncRendererToggle();
+            }
+        }
+        document.getElementById('renderer-toggle').addEventListener('click', e => {
+            const b = e.target.closest('button');
+            if (b) setRenderer(b.dataset.renderer);
+        });
+        syncRendererToggle();
+
+        /**
+         * Take over a render response's drawing, whichever renderer it is for. `known` holds the
+         * drawings already fetched for the same files; without it the files are new or retyped.
+         */
+        function adoptDrawing(data, known = {}) {
+            drawings = known;
+            drawings[data.scene ? 'webgl' : 'svg'] = data;
+            glScene = data.scene || null;
+            combinedSvg = glScene ? glFrameSvg(glScene) : data.svg;
+            realisticTopSvg = glScene ? (data.realisticTop ? combinedSvg : null) : data.realisticTopSvg;
+            realisticBottomSvg = glScene ? (data.realisticBottom ? combinedSvg : null) : data.realisticBottomSvg;
+            hasTop = !!realisticTopSvg;
+            hasBottom = !!realisticBottomSvg;
+            glCanvas.classList.toggle('hidden', !glScene);
+            soloLayer = null;
+            if (glScene) glViewer.setScene(glScene, {fit: false});
+            syncRendererToggle();
+
+            const enable = (el, on) => { el.disabled = !on; el.style.opacity = on ? 1 : 0.4; };
+            enable(document.querySelector('[data-view="top"]'), hasTop);
+            enable(document.querySelector('[data-view="bottom"]'), hasBottom);
+            enable(document.getElementById('png-top-btn'), hasTop);
+            enable(document.getElementById('png-bot-btn'), hasBottom);
+            // The STEP solid needs the same board outline either realistic side needs.
+            enable(document.getElementById('step-btn'), hasTop || hasBottom);
+        }
+
+        /** An empty SVG framing the scene as the SVG renderer would: file coordinates, 0.5 mm margin. */
+        function glFrameSvg(scene) {
+            const [ox, oy] = scene.origin, [x0, y0, x1, y1] = scene.bounds, m = 0.5;
+            return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${ox + x0 - m} ${oy + y0 - m} `
+                + `${x1 - x0 + 2 * m} ${y1 - y0 + 2 * m}"><g id="viewport"/></svg>`;
+        }
+
+        /** Mode, layer visibility and finish colours. The scene's layers are in the list's order. */
+        function syncGlStyle() {
+            if (!glScene || !['layers', 'top', 'bottom'].includes(currentView)) return;
+            glViewer.setMode(currentView);
+            layers.forEach((l, i) => glViewer.setLayerVisible(i,
+                currentView !== 'layers' || (soloLayer === null ? l.visible : i === soloLayer)));
+            const c = SOLDERMASK_COLORS[selectedSoldermask];
+            glViewer.setOptions({maskColor: c.mask, silkColor: c.silk,
+                paste: pasteShown(), pasteOpacity: pasteView.opacity});
+            syncGlView();
+        }
+
+        /** The pan/zoom transform of the SVG frame, restated as the point at the canvas centre. */
+        function syncGlView() {
+            if (!glScene) return;
+            const [ox, oy] = glScene.origin, [x0, y0, x1, y1] = glScene.bounds, m = 0.5;
+            const rect = svgContainer.getBoundingClientRect();
+            if (!rect.width || !rect.height) return;
+            const pxPerMm = PX_PER_MM * scale;
+            const dx = (rect.width / 2 - panX) / pxPerMm, dy = (rect.height / 2 - panY) / pxPerMm;
+            const mirror = viewFlipped();
+            glViewer.setView({cx: mirror ? x1 + m - dx : x0 - m + dx, cy: y1 + m - dy, pxPerMm, mirror});
+        }
+
+        // ===== Download realistic view as PNG thumbnail =====
+        async function downloadThumbnail(side) {
+            if (!projectFiles || projectFiles.length === 0) return;
+            const btn = document.getElementById(side === 'top' ? 'png-top-btn' : 'png-bot-btn');
+            if (btn.disabled) return;
+            // Lock the button's current size so swapping to a spinner doesn't reflow the tab bar.
+            const rect = btn.getBoundingClientRect();
+            const originalHtml = btn.innerHTML;
+            btn.style.width = rect.width + 'px';
+            btn.style.height = rect.height + 'px';
+            btn.disabled = true;
+            btn.innerHTML = '<span class="btn-spinner" aria-label="Generating"></span>';
+            try {
+                // Request a reasonably large width — usable as a thumbnail AND for
+                // closer inspection. Project-list consumers can call the endpoint
+                // directly with a smaller width.
+                const width = 800;
+                const resp = await fetch(`${API_BASE}/thumbnail?side=${side}&width=${width}&soldermask=${selectedSoldermask}`,
+                    {method: 'POST', body: buildLayerBody(projectFiles)});
+                if (!resp.ok) throw new Error('Server error: ' + resp.status);
+                const blob = await resp.blob();
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                const base = (projectName || 'board').replace(/[^a-zA-Z0-9._-]/g, '_');
+                a.download = `${base}-${side}.png`;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                URL.revokeObjectURL(url);
+            } catch (e) {
+                alert('Failed to render PNG: ' + e.message);
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = originalHtml;
+                btn.style.width = '';
+                btn.style.height = '';
+            }
+        }
+
+        // ===== Download the board outline as a STEP solid =====
+        // Same outline the realistic view is clipped to — a real profile layer when the set
+        // ships one, otherwise the silhouette derived from the copper — extruded to the
+        // thickness in the box. The server defaults to 1.6 mm if the field is left empty.
+        async function downloadStep() {
+            if (!projectFiles || projectFiles.length === 0) return;
+            const btn = document.getElementById('step-btn');
+            if (btn.disabled) return;
+            const thickness = document.getElementById('step-thickness').value;
+            if (thickness !== '' && !(parseFloat(thickness) >= 0.05 && parseFloat(thickness) <= 20)) {
+                alert('Board thickness must be between 0.05 and 20 mm.');
+                return;
+            }
+            const rect = btn.getBoundingClientRect();
+            const originalHtml = btn.innerHTML;
+            btn.style.width = rect.width + 'px';
+            btn.style.height = rect.height + 'px';
+            btn.disabled = true;
+            btn.innerHTML = '<span class="btn-spinner" aria-label="Generating"></span>';
+            try {
+                const base = (projectName || 'board').replace(/[^a-zA-Z0-9._-]/g, '_');
+                const params = new URLSearchParams({name: base});
+                if (thickness !== '') params.set('thickness', thickness);
+                const resp = await fetch(`${API_BASE}/step?${params}`,
+                    {method: 'POST', body: buildLayerBody(projectFiles)});
+                if (!resp.ok) {
+                    const detail = await resp.json().catch(() => null);
+                    throw new Error(detail && detail.error ? detail.error : 'Server error: ' + resp.status);
+                }
+                const blob = await resp.blob();
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `${base}.step`;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                URL.revokeObjectURL(url);
+            } catch (e) {
+                alert('Failed to export STEP: ' + e.message);
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = originalHtml;
+                btn.style.width = '';
+                btn.style.height = '';
+            }
+        }
+
+        // ===== Layer type constants =====
+        // Mirrors com.deltaproto.deltagerber.renderer.svg.LayerType.
+        const LAYER_TYPES = ['OUTLINE','COPPER_TOP','COPPER_INNER','COPPER_BOTTOM','SOLDERMASK_TOP','SOLDERMASK_BOTTOM',
+            'SILKSCREEN_TOP','SILKSCREEN_BOTTOM','PASTE_TOP','PASTE_BOTTOM','DRILL','DRILL_PLATED','DRILL_NON_PLATED',
+            'PNP_TOP','PNP_BOTTOM','OTHER'];
+        const LAYER_TYPE_LABELS = {
+            'OUTLINE':'Outline','COPPER_TOP':'Cu Top','COPPER_INNER':'Cu Inner','COPPER_BOTTOM':'Cu Bot',
+            'SOLDERMASK_TOP':'Mask Top','SOLDERMASK_BOTTOM':'Mask Bot',
+            'SILKSCREEN_TOP':'Silk Top','SILKSCREEN_BOTTOM':'Silk Bot',
+            'PASTE_TOP':'Paste Top','PASTE_BOTTOM':'Paste Bot',
+            'DRILL':'Drill','DRILL_PLATED':'Drill PTH','DRILL_NON_PLATED':'Drill NPTH',
+            'PNP_TOP':'PnP Top','PNP_BOTTOM':'PnP Bot','OTHER':'Other'
+        };
+        /** Inner copper carries a stack-up index; every other layer is fully described by its type. */
+        const MAX_INNER_LAYERS = 14;
+
+        /** Dropdown options as `TYPE` or `COPPER_INNER:<n>` — the only type that takes a number. */
+        function layerTypeOptions() {
+            const opts = [{value: 'AUTO', label: 'Auto (detect)'}];
+            for (const t of LAYER_TYPES) {
+                if (t === 'COPPER_INNER') {
+                    for (let n = 1; n <= MAX_INNER_LAYERS; n++) {
+                        opts.push({value: `COPPER_INNER:${n}`, label: `Cu Inner ${n}`});
+                    }
+                    opts.push({value: 'COPPER_INNER', label: 'Cu Inner'});
+                } else {
+                    opts.push({value: t, label: LAYER_TYPE_LABELS[t]});
+                }
+            }
+            return opts;
+        }
+
+        const layerTypeValue = layer =>
+            layer.layerType === 'COPPER_INNER' && layer.layerNumber
+                ? `COPPER_INNER:${layer.layerNumber}` : layer.layerType;
+
+        // ===== File input & drag-drop =====
+        fileInput.addEventListener('change', (e) => {
+            if (e.target.files.length > 0) loadFile(e.target.files[0]);
+        });
+        viewerContainer.addEventListener('dragover', (e) => {
+            e.preventDefault(); viewerContainer.classList.add('drag-over');
+        });
+        viewerContainer.addEventListener('dragleave', () => viewerContainer.classList.remove('drag-over'));
+        viewerContainer.addEventListener('drop', (e) => {
+            e.preventDefault(); viewerContainer.classList.remove('drag-over');
+            if (e.dataTransfer.files.length > 0) loadFile(e.dataTransfer.files[0]);
+        });
+
+        // ===== Main load flow =====
+        async function loadExample() {
+            const loadingStatus = document.getElementById('loading-status');
+            const progressBar = document.querySelector('.progress-bar');
+            showCanvas();
+            dropZone.classList.add('hidden');
+            loading.classList.remove('hidden');
+            progressBar.classList.add('progress-bar-indeterminate');
+            loadingStatus.textContent = 'Loading NUCLEO-L031K6 example...';
+            try {
+                const resp = await fetch(`${API_BASE}/nucleo-l031k6-example.zip`);
+                if (!resp.ok) throw new Error('Failed to fetch example');
+                const blob = await resp.blob();
+                const file = new File([blob], 'nucleo-l031k6-example.zip', {type: 'application/zip'});
+                loading.classList.add('hidden');
+                progressBar.classList.remove('progress-bar-indeterminate');
+                await loadFile(file);
+            } catch (e) {
+                alert('Failed to load example: ' + e.message);
+                loading.classList.add('hidden');
+                progressBar.classList.remove('progress-bar-indeterminate');
+                dropZone.classList.remove('hidden');
+            }
+        }
+
+        async function loadFile(file) {
+            if (!file.name.endsWith('.zip')) { alert('Please select a ZIP file'); return; }
+            const loadingStatus = document.getElementById('loading-status');
+            const progressBar = document.querySelector('.progress-bar');
+            showCanvas();
+            dropZone.classList.add('hidden');
+            loading.classList.remove('hidden');
+            progressBar.classList.add('progress-bar-indeterminate');
+
+            try {
+                loadingStatus.textContent = 'Extracting ' + file.name + '...';
+                const arrayBuffer = await file.arrayBuffer();
+                const rawFiles = await extractZip(arrayBuffer);
+
+                loadingStatus.textContent = 'Detected ' + rawFiles.length + ' files, analyzing...';
+                projectName = file.name;
+                projectFiles = rawFiles.map(f => {
+                    const fileType = detectFileType(f.name, f.content);
+                    // No layerType: the server classifies. `userTyped` records whether the value
+                    // that comes back was chosen by a person, so a later render can re-derive the
+                    // machine's guess while leaving the person's decision alone.
+                    return {name: f.name, content: f.content, fileType,
+                            layerType: null, layerNumber: null, userTyped: false};
+                }).filter(f => f.fileType !== 'unknown');
+
+                // Save to IndexedDB
+                try { await saveProject(projectName, projectFiles); } catch(e) { console.warn('IndexedDB save failed', e); }
+
+                loadingStatus.textContent = 'Rendering ' + projectFiles.length + ' layers...';
+                await renderFromFiles(projectFiles);
+            } catch (error) {
+                alert('Error: ' + error.message);
+                dropZone.classList.remove('hidden');
+            } finally {
+                loading.classList.add('hidden');
+                progressBar.classList.remove('progress-bar-indeterminate');
+            }
+        }
+
+        /**
+         * Take the server's resolved layer types — it is the only classifier — and remember them.
+         *
+         * Matched by name, because the server drops files it could not parse, so the two lists
+         * differ in length. `userTyped` survives: it lives on projectFiles and says whether the
+         * type came from a person or from the classifier.
+         */
+        async function adoptLayerTypes(serverLayers) {
+            const resolved = new Map((serverLayers || []).map(l => [l.name, l]));
+            const typedByUser = new Map(projectFiles.map(f => [f.name, !!f.userTyped]));
+            for (const layer of layers) {
+                const r = resolved.get(layer.name);
+                if (!r) continue;
+                layer.layerType = r.layerType;
+                layer.layerNumber = r.layerNumber;
+                layer.color = r.color;
+                layer.userTyped = typedByUser.get(layer.name) || false;
+            }
+            for (const f of projectFiles) {
+                const r = resolved.get(f.name);
+                if (!r) continue;
+                f.layerType = r.layerType;
+                f.layerNumber = r.layerNumber;
+            }
+            try { await saveProject(projectName, projectFiles); } catch (e) { console.warn('IndexedDB save failed', e); }
+        }
+
+        async function renderFromFiles(files) {
+            const data = await sendRenderRequest(files);
+            if (data.error) throw new Error(data.error);
+
+            layers = data.layers.map((layer, index) => ({...layer, visible: true, index}));
+            adoptDrawing(data);
+            components = data.components || [];
+            renderCentroidTable();
+            warnings = data.warnings || [];
+            renderWarningsTab();
+            adoptAnalysis(data);
+
+            await adoptLayerTypes(data.layers);
+
+            document.getElementById('view-tabs').style.display = 'flex';
+            currentView = 'layers';
+            document.querySelectorAll('.view-tab').forEach(t => t.classList.toggle('active', t.dataset.view === 'layers'));
+            document.getElementById('paste-controls').classList.add('hidden');
+            renderSvg();
+            renderLayerList();
+            fitToView();
+        }
+
+        /**
+         * Bring the canvas forward so the Processing dialog on it can be seen: a panel view
+         * (centroid, warnings, PCB info) hides the canvas, and on a phone so does an open layer
+         * sheet — which is where the recent-project list lives.
+         */
+        function showCanvas() {
+            ['centroid-panel', 'warnings-panel', 'pcbinfo-panel'].forEach(id =>
+                document.getElementById(id).classList.add('hidden'));
+            document.getElementById('viewer-container').classList.remove('hidden');
+            const sidebar = document.getElementById('sidebar');
+            const head = document.getElementById('sidebar-head');
+            if (sidebar) sidebar.classList.remove('open');
+            if (head) head.setAttribute('aria-expanded', 'false');
+        }
+
+        // ===== Re-open from IndexedDB =====
+        async function reopenProject(id) {
+            const loadingStatus = document.getElementById('loading-status');
+            const progressBar = document.querySelector('.progress-bar');
+            showCanvas();
+            dropZone.classList.add('hidden');
+            loading.classList.remove('hidden');
+            progressBar.classList.add('progress-bar-indeterminate');
+
+            try {
+                const project = await loadProject(id);
+                loadingStatus.textContent = 'Rendering ' + project.files.length + ' layers...';
+                projectName = project.name;
+                projectFiles = project.files;
+                await renderFromFiles(projectFiles);
+            } catch (error) {
+                alert('Error: ' + error.message);
+                dropZone.classList.remove('hidden');
+            } finally {
+                loading.classList.add('hidden');
+                progressBar.classList.remove('progress-bar-indeterminate');
+            }
+        }
+
+        // ===== Layer list =====
+        let visibilityBeforeHover = null; // saved state during hover-solo
+
+        function renderLayerList() {
+            // The count is what the sheet's head shows while the list is tucked away on a phone.
+            const count = document.getElementById('layer-count');
+            if (count) count.textContent = layers.length ? '(' + layers.length + ')' : '';
+            if (layers.length === 0) {
+                layerList.innerHTML = '<div class="no-layers">No layers loaded</div>';
+                return;
+            }
+            commonPrefix = computeCommonPrefix(layers.map(l => l.name));
+            layerList.innerHTML = layers.map((layer, index) => {
+                const selected = layerTypeValue(layer);
+                const opts = layerTypeOptions().map(o =>
+                    `<option value="${o.value}" ${selected === o.value ? 'selected' : ''}>${o.label}</option>`
+                ).join('');
+                return `<div class="layer-item" data-index="${index}"
+                        onmouseenter="hoverLayerStart(${index})"
+                        onmouseleave="hoverLayerEnd()">
+                    <input type="checkbox" ${layer.visible ? 'checked' : ''}
+                        onclick="event.stopPropagation(); toggleLayer(${index})">
+                    <div class="color-dot" style="background: ${layer.color}"></div>
+                    <span class="name" title="${layer.name}" onclick="toggleLayer(${index})" style="cursor:pointer">${splitFilename(layer.name)}</span>
+                    <select class="layer-type-select" onchange="changeLayerType(${index}, this.value)" onclick="event.stopPropagation()">
+                        ${opts}
+                    </select>
+                </div>`;
+            }).join('');
+            updateSelectAllCheckbox();
+            updateSideButtons();
+        }
+
+        function updateSelectAllCheckbox() {
+            const cb = document.getElementById('select-all-layers');
+            if (!cb || layers.length === 0) return;
+            const visCount = layers.filter(l => l.visible).length;
+            cb.checked = visCount === layers.length;
+            cb.indeterminate = visCount > 0 && visCount < layers.length;
+        }
+
+        function toggleAllLayers() {
+            const cb = document.getElementById('select-all-layers');
+            const newState = cb.checked;
+            layers.forEach(l => l.visible = newState);
+            applyLayerVisibility();
+            renderLayerList();
+        }
+
+        const TOP_TYPES = ['COPPER_TOP','SOLDERMASK_TOP','SILKSCREEN_TOP','PASTE_TOP','PNP_TOP'];
+        const BOTTOM_TYPES = ['COPPER_BOTTOM','SOLDERMASK_BOTTOM','SILKSCREEN_BOTTOM','PASTE_BOTTOM','PNP_BOTTOM'];
+        const SHARED_TYPES = ['OUTLINE','DRILL','DRILL_PLATED','DRILL_NON_PLATED'];
+
+        /** The layers the Top or Bot button shows: that side's own, plus what both sides share. */
+        function sidePick(side) {
+            const sideTypes = side === 'top' ? TOP_TYPES : BOTTOM_TYPES;
+            return layers.filter(l => sideTypes.includes(l.layerType) || SHARED_TYPES.includes(l.layerType));
+        }
+
+        function selectSide(side) {
+            const pick = sidePick(side);
+            layers.forEach(l => { l.visible = pick.includes(l); });
+            applyLayerVisibility();
+            renderLayerList();
+        }
+
+        /**
+         * The side whose button's selection the visible layers are, exactly — so the button stays
+         * lit after a click until a layer is toggled away from it — or null. A pick with none of
+         * the side's own layers in it (a set with no bottom files) names no side.
+         */
+        function selectedSide() {
+            const visible = layers.filter(l => l.visible);
+            for (const side of ['top', 'bottom']) {
+                const sideTypes = side === 'top' ? TOP_TYPES : BOTTOM_TYPES;
+                const pick = sidePick(side);
+                if (pick.some(l => sideTypes.includes(l.layerType))
+                    && pick.length === visible.length && pick.every(l => l.visible)) return side;
+            }
+            return null;
+        }
+
+        function updateSideButtons() {
+            const side = selectedSide();
+            document.getElementById('side-top').classList.toggle('active', side === 'top');
+            document.getElementById('side-bottom').classList.toggle('active', side === 'bottom');
+        }
+
+        /**
+         * Whether the layer view is looking at the board from below: every visible layer is a
+         * bottom layer. The outline and the drills belong to both sides, so they never decide it,
+         * and on their own they are not a bottom view either.
+         */
+        function bottomSideShown() {
+            const visible = layers.filter(l => l.visible);
+            return visible.some(l => BOTTOM_TYPES.includes(l.layerType))
+                && visible.every(l => BOTTOM_TYPES.includes(l.layerType) || SHARED_TYPES.includes(l.layerType));
+        }
+
+        /** Whether what is on the canvas is seen from below — and so drawn mirrored. */
+        function viewFlipped() {
+            return currentView === 'bottom' || (currentView === 'layers' && bottomSideShown());
+        }
+
+        /**
+         * Mirror the viewport group about the viewBox's vertical centre line, or put it back: the
+         * group's own transform is kept on it the first time, so the flip can be applied and
+         * undone in place, without re-parsing the SVG. The caption beside the grid says which
+         * way the board is being looked at.
+         */
+        function setViewportFlip(svg, flip) {
+            const vb = svg.getAttribute('viewBox');
+            const viewport = svg.querySelector('#viewport');
+            if (!vb || !viewport) return;
+            if (viewport.dataset.transform === undefined) {
+                viewport.dataset.transform = viewport.getAttribute('transform') || '';
+            }
+            const [vx,,vw] = vb.split(' ').map(Number);
+            const base = viewport.dataset.transform;
+            viewport.setAttribute('transform', flip ? `translate(${vx + vw + vx}, 0) scale(-1, 1) ${base}` : base);
+            setViewHint(flip ? 'Bottom view' : 'Top view');
+        }
+
+        function setViewHint(text) {
+            const hint = document.getElementById('view-hint');
+            if (hint) hint.textContent = text ? ' \u00b7 ' + text : '';
+        }
+
+        /** Where a Gerber x lands in the SVG's frame: mirrored when the board is seen from below. */
+        function viewX(x, vx, vw) {
+            return viewFlipped() ? 2 * vx + vw - x : x;
+        }
+
+        function toggleLayer(index) {
+            layers[index].visible = !layers[index].visible;
+            applyLayerVisibility();
+            renderLayerList();
+        }
+
+        function applyLayerVisibility() {
+            if (currentView !== 'layers') return;
+            syncGlStyle();
+            for (const layer of layers) {
+                const el = svgContent.querySelector(`#${CSS.escape(layer.id)}`);
+                if (el) el.setAttribute('display', layer.visible ? 'inline' : 'none');
+            }
+            // A selection that has become (or stopped being) the bottom side turns the view over.
+            const svg = svgContent.querySelector('svg');
+            if (svg) {
+                setViewportFlip(svg, viewFlipped());
+                drawDfmMarker(svg);
+            }
+        }
+
+        function hoverLayerStart(index) {
+            if (currentView !== 'layers') return;
+            // A touch screen has no hover: a tap would solo the layer it is about to toggle.
+            if (window.matchMedia('(hover: none)').matches) return;
+            // Save current visibility state and solo the hovered layer
+            visibilityBeforeHover = layers.map(l => l.visible);
+            soloLayer = index;
+            syncGlStyle();
+            for (let i = 0; i < layers.length; i++) {
+                const el = svgContent.querySelector(`#${CSS.escape(layers[i].id)}`);
+                if (el) el.setAttribute('display', i === index ? 'inline' : 'none');
+            }
+        }
+
+        function hoverLayerEnd() {
+            if (currentView !== 'layers' || !visibilityBeforeHover) return;
+            soloLayer = null;
+            syncGlStyle();
+            // Restore saved visibility state
+            for (let i = 0; i < layers.length; i++) {
+                const el = svgContent.querySelector(`#${CSS.escape(layers[i].id)}`);
+                if (el) el.setAttribute('display', visibilityBeforeHover[i] ? 'inline' : 'none');
+            }
+            visibilityBeforeHover = null;
+        }
+
+        let typeChangeTimer = null;
+        async function changeLayerType(index, value) {
+            const [newType, num] = value.split(':');
+            const userTyped = value !== 'AUTO';
+            const newNumber = num ? Number(num) : null;
+            layers[index].layerType = newType;
+            layers[index].layerNumber = newNumber;
+            layers[index].userTyped = userTyped;
+            const file = projectFiles.find(f => f.name === layers[index].name);
+            if (file) { file.layerType = newType; file.layerNumber = newNumber; file.userTyped = userTyped; }
+            // Save updated types to IndexedDB
+            try { await saveProject(projectName, projectFiles); } catch(e) {}
+            // Debounce server call
+            clearTimeout(typeChangeTimer);
+            typeChangeTimer = setTimeout(async () => {
+                try {
+                    const data = await sendRenderRequest(projectFiles);
+                    adoptDrawing(data);
+                    warnings = data.warnings || [];
+                    renderWarningsTab();
+                    if (currentView === 'warnings') { refreshWarningsPanel(); }
+                    adoptAnalysis(data);
+                    // Picking "Auto" sends AUTO; this is where the detected type comes back. The
+                    // server also overrides a drill file typed as anything else.
+                    await adoptLayerTypes(data.layers);
+                    renderLayerList();
+                    renderSvg();
+                    if (currentView !== 'layers' && currentView !== 'warnings' && currentView !== 'pcbinfo') fitToView();
+                } catch (e) { console.error('Re-render failed:', e); }
+            }, 500);
+        }
+
+        // ===== Rendering =====
+        function renderSvg() {
+            syncGlStyle();
+            let svgStr = null;
+            if (currentView === 'layers') svgStr = combinedSvg;
+            else if (currentView === 'top') svgStr = realisticTopSvg;
+            else if (currentView === 'bottom') svgStr = realisticBottomSvg;
+
+            if (!svgStr) {
+                svgContent.innerHTML = '<div style="color:#666;text-align:center;padding:40px;">No realistic view available.<br><small>Ensure an Outline layer type is assigned.</small></div>';
+                setViewHint('');
+                return;
+            }
+            const parser = new DOMParser();
+            const doc = parser.parseFromString(svgStr, 'image/svg+xml');
+            const svg = doc.querySelector('svg');
+            if (svg) {
+                const vb = svg.getAttribute('viewBox');
+                if (vb) {
+                    const [,,w,h] = vb.split(' ').map(Number);
+                    svg.setAttribute('width', w + 'mm');
+                    svg.setAttribute('height', h + 'mm');
+                }
+                svg.style.overflow = 'visible';
+                setViewportFlip(svg, viewFlipped());
+                applySoldermaskColor(svg);
+                if (currentView === 'top' || currentView === 'bottom') applyPasteOverlay(svg);
+                svgContent.innerHTML = '';
+                svgContent.appendChild(svg);
+                drawDfmMarker(svg);
+            }
+            updateTransform();
+        }
+
+        // ===== DFM finding → its place in the layer view =====
+        // A finding carries the layer it was found on and a coordinate in the Gerber frame (mm,
+        // Y up). Clicking it opens the layer view with that layer shown, centred on the place at a
+        // zoom where a few millimetres fill the canvas, with a ring drawn over it. The rendered
+        // SVG's viewport group flips Y — translate(0, 2·minY + height) scale(1,-1) — so a Gerber
+        // y lands at 2·minY + height − y in the SVG's own frame, and the marker is drawn there,
+        // outside the viewport group, so it is never recoloured or hidden with a layer.
+        let dfmMarker = null;           // {x, y} in mm, Gerber frame; cleared on the next load
+        const FOCUS_SPAN_MM = 6;        // how much board fills the shorter side when a finding is shown
+
+        function locateFinding(layerName, x, y) {
+            if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+            const layer = layers.find(l => l.name === layerName);
+            if (layer && !layer.visible) {
+                layer.visible = true;
+                renderLayerList();
+            }
+            dfmMarker = {x, y};
+            switchView('layers');       // renders the SVG, draws the marker, fits the board
+            applyLayerVisibility();
+            const svg = svgContent.querySelector('svg');
+            const vb = svg && svg.getAttribute('viewBox');
+            if (!vb) return;
+            const [vx, vy, vw, vh] = vb.split(' ').map(Number);
+            const px = (viewX(x, vx, vw) - vx) * PX_PER_MM;
+            const py = (vy + vh - y) * PX_PER_MM;
+            const rect = svgContainer.getBoundingClientRect();
+            const height = visibleHeight(rect);
+            scale = Math.max(MIN_SCALE, Math.min(MAX_SCALE,
+                Math.min(rect.width, height) / (FOCUS_SPAN_MM * PX_PER_MM)));
+            panX = rect.width / 2 - px * scale;
+            panY = height / 2 - py * scale;
+            updateTransform();
+        }
+
+        function drawDfmMarker(svg) {
+            svg.querySelectorAll('#dfm-marker').forEach(el => el.remove());
+            if (!dfmMarker || currentView !== 'layers') return;
+            const vb = svg.getAttribute('viewBox');
+            if (!vb) return;
+            const [vx, vy, vw, vh] = vb.split(' ').map(Number);
+            const cx = viewX(dfmMarker.x, vx, vw), cy = 2 * vy + vh - dfmMarker.y;
+            const ns = 'http://www.w3.org/2000/svg';
+            const g = document.createElementNS(ns, 'g');
+            g.setAttribute('id', 'dfm-marker');
+            g.setAttribute('pointer-events', 'none');
+            // Sized in millimetres for the zoom locateFinding sets (FOCUS_SPAN_MM across the
+            // canvas): the view is scaled by a CSS transform, which non-scaling-stroke does not
+            // see, so a stroke in user units is the only one that comes out a predictable size.
+            g.setAttribute('fill', 'none');
+            g.setAttribute('stroke', '#ff3b30');
+            g.setAttribute('stroke-width', '0.06');
+            g.setAttribute('stroke-linecap', 'round');
+            const shapes = [['circle', {cx, cy, r: 0.5}]];
+            for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+                shapes.push(['line', {x1: cx + dx * 0.7, y1: cy + dy * 0.7, x2: cx + dx * 1.3, y2: cy + dy * 1.3}]);
+            }
+            for (const [tag, attrs] of shapes) {
+                const el = document.createElementNS(ns, tag);
+                for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+                g.appendChild(el);
+            }
+            svg.appendChild(g);
+        }
+
+        // ===== Soldermask color =====
+        function setSoldermask(name) {
+            if (!SOLDERMASK_COLORS[name]) return;
+            selectedSoldermask = name;
+            document.querySelectorAll('.sm-swatch').forEach(s =>
+                s.classList.toggle('active', s.dataset.color === name));
+            // Recolor the realistic view in place (no server round-trip).
+            syncGlStyle();
+            const svg = svgContent.querySelector('svg');
+            if (svg) applySoldermaskColor(svg);
+        }
+
+        // Recolor the soldermask + silkscreen of a realistic SVG to the selected color.
+        // The renderer tags the mask rect (.pcb-soldermask) and silkscreen group
+        // (.pcb-silkscreen); silkscreen child shapes carry explicit fill/stroke, so we
+        // rewrite each non-"none" value to match what the renderer would emit. No-op on
+        // the all-layers view, which has neither marker.
+        function applySoldermaskColor(svgEl) {
+            const c = SOLDERMASK_COLORS[selectedSoldermask];
+            if (!svgEl || !c) return;
+            svgEl.querySelectorAll('.pcb-soldermask').forEach(el => el.setAttribute('fill', c.mask));
+            svgEl.querySelectorAll('.pcb-silkscreen').forEach(g => {
+                g.setAttribute('fill', c.silk);
+                g.setAttribute('color', c.silk);
+                g.querySelectorAll('*').forEach(el => {
+                    const f = el.getAttribute('fill');
+                    if (f && f !== 'none') el.setAttribute('fill', c.silk);
+                    const s = el.getAttribute('stroke');
+                    if (s && s !== 'none') el.setAttribute('stroke', c.silk);
+                });
+            });
+        }
+
+        // ===== Paste and stencil (realistic views) =====
+        // The realistic SVG carries the side's paste twice, hidden: as paste (.pcb-paste) and as
+        // a stencil sheet with the apertures cut out (.pcb-stencil). Which one shows, and how
+        // opaque, is decided here and re-applied whenever the view is rendered. Hovering a
+        // checkbox's label previews it without committing.
+        const pasteView = {shown: false, stencil: false, opacity: 0.85, hover: null};
+
+        /** What lies over the board right now: a hovered label previews its own. */
+        function pasteShown() {
+            if (pasteView.hover !== null) return pasteView.hover;
+            return !pasteView.shown ? 'none' : pasteView.stencil ? 'stencil' : 'paste';
+        }
+
+        function applyPasteOverlay(svg) {
+            const controls = document.getElementById('paste-controls');
+            const paste = svg && svg.querySelector('.pcb-paste');
+            const stencil = svg && svg.querySelector('.pcb-stencil');
+            const side = currentView === 'top' ? 'PASTE_TOP' : 'PASTE_BOTTOM';
+            const available = glScene ? layers.some(l => l.layerType === side && l.type === 'gerber') : !!paste;
+            controls.classList.toggle('unavailable', !available);
+            controls.querySelectorAll('input').forEach(i => i.disabled = !available);
+            controls.title = available ? '' : 'This side has no paste layer';
+            if (glScene) { syncGlStyle(); return; }
+            if (!available) return;
+            const mode = pasteShown();
+            paste.setAttribute('display', mode === 'paste' ? 'inline' : 'none');
+            paste.setAttribute('opacity', pasteView.opacity);
+            if (stencil) {
+                stencil.setAttribute('display', mode === 'stencil' ? 'inline' : 'none');
+                stencil.setAttribute('opacity', pasteView.opacity);
+            }
+        }
+
+        function refreshPasteOverlay() {
+            applyPasteOverlay(svgContent.querySelector('svg'));
+        }
+
+        function setPasteShown(on) {
+            pasteView.shown = on;
+            if (!on) {
+                pasteView.stencil = false;
+                document.getElementById('stencil-toggle').checked = false;
+            }
+            refreshPasteOverlay();
+        }
+
+        /** A stencil is the paste shown inverted, so asking for one shows the paste too. */
+        function setStencil(on) {
+            pasteView.stencil = on;
+            if (on && !pasteView.shown) {
+                pasteView.shown = true;
+                document.getElementById('paste-toggle').checked = true;
+            }
+            refreshPasteOverlay();
+        }
+
+        function setPasteOpacity(percent) {
+            pasteView.opacity = Math.max(0, Math.min(100, Number(percent))) / 100;
+            refreshPasteOverlay();
+        }
+
+        (function initPasteHover() {
+            // A touch screen has no hover; a tap would preview what it is about to toggle.
+            if (window.matchMedia('(hover: none)').matches) return;
+            for (const [id, mode] of [['paste-label', 'paste'], ['stencil-label', 'stencil']]) {
+                const label = document.getElementById(id);
+                label.addEventListener('mouseenter', () => { pasteView.hover = mode; refreshPasteOverlay(); });
+                label.addEventListener('mouseleave', () => { pasteView.hover = null; refreshPasteOverlay(); });
+            }
+        })();
+
+        function switchView(view) {
+            if (view === 'top' && !hasTop) return;
+            if (view === 'bottom' && !hasBottom) return;
+            if (view === 'centroid' && (!components || components.length === 0)) return;
+            if (view === 'warnings' && (!warnings || warnings.length === 0)) return;
+            if (view === 'pcbinfo' && !pcbInfo && !analysisRun) return;
+            currentView = view;
+            document.querySelectorAll('.view-tab').forEach(t => t.classList.toggle('active', t.dataset.view === view));
+            document.getElementById('paste-controls').classList.toggle('hidden', view !== 'top' && view !== 'bottom');
+            const vc = document.getElementById('viewer-container');
+            const cp = document.getElementById('centroid-panel');
+            const wp = document.getElementById('warnings-panel');
+            const pp = document.getElementById('pcbinfo-panel');
+            [vc, cp, wp, pp].forEach(p => p.classList.add('hidden'));
+            if (view === 'centroid') {
+                cp.classList.remove('hidden');
+                refreshCentroidTable();
+            } else if (view === 'warnings') {
+                wp.classList.remove('hidden');
+                refreshWarningsPanel();
+            } else if (view === 'pcbinfo') {
+                pp.classList.remove('hidden');
+                refreshPcbInfoPanel();
+            } else {
+                vc.classList.remove('hidden');
+                renderSvg();
+                fitToView();
+            }
+        }
+
+        // ===== Version badge =====
+        // The server rewrites the placeholder as it serves the page; a host that serves this file
+        // straight from the jar's resources does not, and then there is nothing honest to show.
+        (function showVersion() {
+            const el = document.getElementById('app-version');
+            if (!el) return;
+            const v = el.textContent.trim();
+            if (!v || v.startsWith('__')) el.style.display = 'none';
+            else el.textContent = v.startsWith('v') ? v : 'v' + v;
+        })();
+
+        // ===== Pan & Zoom =====
+        // Pointer events serve mouse, pen and touch alike: one pointer pans, two pinch-zoom about
+        // the point between them (the artwork under the fingers stays under the fingers), and a
+        // wheel zooms about the cursor. Pointer capture keeps a drag alive when it leaves the
+        // canvas, which is also what makes a pan survive crossing the floating buttons.
+        const MIN_SCALE = 0.1, MAX_SCALE = 50;
+        const pointers = new Map();     // pointerId -> {x, y}, every pointer currently down
+        let pinch = null;               // the pinch in progress: its start distance and anchor
+
+        function zoomAbout(cx, cy, ns) {
+            ns = Math.max(MIN_SCALE, Math.min(MAX_SCALE, ns));
+            panX = cx - (cx - panX) * (ns / scale);
+            panY = cy - (cy - panY) * (ns / scale);
+            scale = ns;
+            updateTransform();
+        }
+
+        function beginPan(p) { isPanning = true; startX = p.x - panX; startY = p.y - panY; }
+
+        svgContainer.addEventListener('pointerdown', (e) => {
+            if (e.pointerType === 'mouse' && e.button !== 0) return;
+            svgContainer.setPointerCapture(e.pointerId);
+            pointers.set(e.pointerId, {x: e.clientX, y: e.clientY});
+            if (pointers.size === 1) {
+                beginPan(pointers.get(e.pointerId));
+            } else if (pointers.size === 2) {
+                isPanning = false;
+                const [a, b] = [...pointers.values()];
+                pinch = {dist: Math.hypot(a.x - b.x, a.y - b.y), scale, panX, panY,
+                         mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2};
+            }
+            e.preventDefault();
+        });
+        svgContainer.addEventListener('pointermove', (e) => {
+            if (!pointers.has(e.pointerId)) return;
+            pointers.set(e.pointerId, {x: e.clientX, y: e.clientY});
+            if (pinch && pointers.size >= 2) {
+                const [a, b] = [...pointers.values()];
+                const rect = svgContainer.getBoundingClientRect();
+                const dist = Math.hypot(a.x - b.x, a.y - b.y);
+                if (dist < 1) return;
+                const ns = Math.max(MIN_SCALE, Math.min(MAX_SCALE, pinch.scale * dist / pinch.dist));
+                // The point that was under the initial midpoint follows the current midpoint.
+                const m0x = pinch.mx - rect.left, m0y = pinch.my - rect.top;
+                const mx = (a.x + b.x) / 2 - rect.left, my = (a.y + b.y) / 2 - rect.top;
+                panX = mx - (m0x - pinch.panX) * (ns / pinch.scale);
+                panY = my - (m0y - pinch.panY) * (ns / pinch.scale);
+                scale = ns;
+                updateTransform();
+            } else if (isPanning) {
+                panX = e.clientX - startX; panY = e.clientY - startY; updateTransform();
+            }
+        });
+        function endPointer(e) {
+            if (!pointers.has(e.pointerId)) return;
+            pointers.delete(e.pointerId);
+            if (pointers.size < 2) pinch = null;
+            if (pointers.size === 1) beginPan([...pointers.values()][0]);   // lift one finger, keep panning with the other
+            else if (pointers.size === 0) isPanning = false;
+        }
+        svgContainer.addEventListener('pointerup', endPointer);
+        svgContainer.addEventListener('pointercancel', endPointer);
+
+        svgContainer.addEventListener('wheel', (e) => {
+            e.preventDefault();
+            const rect = svgContainer.getBoundingClientRect();
+            zoomAbout(e.clientX - rect.left, e.clientY - rect.top, scale * (e.deltaY > 0 ? 0.9 : 1.1));
+        }, {passive: false});
+
+        document.getElementById('zoom-in').addEventListener('click', () => {
+            const r = svgContainer.getBoundingClientRect();
+            zoomAbout(r.width / 2, visibleHeight(r) / 2, scale * 1.25);
+        });
+        document.getElementById('zoom-out').addEventListener('click', () => {
+            const r = svgContainer.getBoundingClientRect();
+            zoomAbout(r.width / 2, visibleHeight(r) / 2, scale * 0.8);
+        });
+        document.getElementById('zoom-fit').addEventListener('click', fitToView);
+
+        /** The phone layout docks the layer sheet over the canvas's bottom edge. */
+        const phoneLayout = window.matchMedia('(max-width: 768px)');
+        function sheetPeek() {
+            if (!phoneLayout.matches) return 0;
+            const v = getComputedStyle(document.documentElement).getPropertyValue('--sheet-peek');
+            return parseFloat(v) || 0;
+        }
+        /** The canvas height not covered by the sheet's peek. */
+        function visibleHeight(rect) { return rect.height - sheetPeek(); }
+
+        function fitToView() {
+            const svg = svgContent.querySelector('svg');
+            if (!svg) return;
+            const rect = svgContainer.getBoundingClientRect();
+            const vb = svg.getAttribute('viewBox');
+            if (!vb) return;
+            const [,,w,h] = vb.split(' ').map(Number);
+            const sw = w * PX_PER_MM, sh = h * PX_PER_MM;
+            const pad = phoneLayout.matches ? 16 : 40;
+            const height = visibleHeight(rect);
+            scale = Math.min((rect.width - pad*2) / sw, (height - pad*2) / sh, 10);
+            panX = (rect.width - sw * scale) / 2;
+            panY = (height - sh * scale) / 2;
+            updateTransform();
+        }
+
+        function updateTransform() {
+            svgContent.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+            zoomLevel.textContent = Math.round(scale * 100) + '%';
+            updateGrid();
+            syncGlView();
+        }
+
+        /**
+         * Keep the backdrop grid on the board's own scale: one square is 10 mm of PCB, wherever
+         * the view is panned or zoomed to. The rendered SVG is sized in millimetres, so a
+         * millimetre is PX_PER_MM CSS pixels before the pan/zoom transform and PX_PER_MM * scale
+         * after it; the pan offset is in the same coordinates the grid's background-position uses,
+         * both measured from the viewer's top-left, so the grid tracks the artwork exactly.
+         *
+         * The lines are painted by the container rather than inside the transformed element on
+         * purpose — scaled with the content they would thicken and blur as you zoom in.
+         */
+        function updateGrid() {
+            const cell = GRID_MM * PX_PER_MM * scale;
+            viewerContainer.style.backgroundSize = `${cell}px ${cell}px`;
+            viewerContainer.style.backgroundPosition = `${panX}px ${panY}px`;
+        }
+
+        // ===== Centroid table =====
+        let centroidSortCol = 'refdes';
+        let centroidSortAsc = true;
+
+        function renderCentroidTable() {
+            const tab = document.getElementById('centroid-tab');
+            if (!tab) return;
+            if (!components || components.length === 0) {
+                tab.disabled = true;
+                tab.style.opacity = '0.4';
+                tab.textContent = 'Centroid';
+                return;
+            }
+            tab.disabled = false;
+            tab.style.opacity = '1';
+            tab.textContent = `Centroid (${components.length})`;
+        }
+
+        // ===== PCB Information =====
+        const SIDE_LABELS = {NONE: 'None', TOP: 'Top', BOTTOM: 'Bottom', BOTH: 'Both', NA: '—', INNER: 'Inner', UNKNOWN: '?'};
+
+        function renderPcbInfoTab() {
+            const tab = document.getElementById('pcbinfo-tab');
+            if (!tab) return;
+            const usable = !!(pcbInfo || analysisRun);
+            tab.disabled = !usable;
+            tab.style.opacity = usable ? 1 : 0.4;
+            tab.textContent = analysisRun ? 'PCB Information (analysing…)' : 'PCB Information';
+        }
+
+        /** A value cell, or a muted em-dash when the files do not answer the question. */
+        function infoValue(value, unit) {
+            if (value === null || value === undefined || value === '') {
+                return '<span class="pcbinfo-val absent">—</span>';
+            }
+            const suffix = unit ? `<span class="pcbinfo-unit">${unit}</span>` : '';
+            return `<span class="pcbinfo-val">${escapeHtml(value)}${suffix}</span>`;
+        }
+
+        function infoRow(key, value, unit, badge) {
+            return `<div class="pcbinfo-item"><span class="pcbinfo-key">${escapeHtml(key)}${badge || ''}</span>${infoValue(value, unit)}</div>`;
+        }
+
+        function infoSection(title, rows, wide) {
+            return `<div class="pcbinfo-section${wide ? ' wide' : ''}"><h3>${escapeHtml(title)}</h3>
+                <div class="pcbinfo-grid">${rows.join('')}</div></div>`;
+        }
+
+        const fixed = (n, d) => (n === null || n === undefined) ? null : Number(n).toFixed(d);
+
+        // Lengths in both mm and mil, because fabricators' capability tables quote in either and
+        // a designer should not have to convert to read the board against one.
+        const MM_PER_MIL = 0.0254;
+        const mmText = (mm, dMm) => (mm === null || mm === undefined) ? null
+            : `${Number(mm).toFixed(dMm)} mm (${(Number(mm) / MM_PER_MIL).toFixed(2)} mil)`;
+        const umText = um => (um === null || um === undefined) ? null
+            : `${Number(um).toFixed(1)} µm (${(Number(um) / 1000 / MM_PER_MIL).toFixed(2)} mil)`;
+        const side = s => (s === null || s === undefined) ? null : (SIDE_LABELS[s] || s);
+        const yesNo = b => b ? 'Yes' : 'No';
+
+        // Via in pad — a drilled hole inside an SMD pad — forces a filled & capped via process
+        // (IPC-4761 Type VII). null means the set had no paste or no drill to judge from.
+        // Clearance and conductor width are measured on the copper's geometry, not read from the
+        // aperture table like the track width — so they carry a place: the layer, the nets and the
+        // coordinate of the tightest gap, which is what a designer goes and looks at.
+        // The server says which figures are still beta: measured and tested, but not yet checked
+        // against an independent DFM tool. The badge travels with the number so nobody quotes off it.
+        function beta(i, field) {
+            return (i.betaFigures || []).includes(field)
+                ? ' <span class="beta" title="Beta: checked against an independent DFM tool on a handful of boards, not yet on a corpus">BETA</span>'
+                : '';
+        }
+
+        function clearance(i) {
+            if (i.minClearanceMm === null || i.minClearanceMm === undefined) return null;
+            const at = i.minClearanceAt;
+            let text = mmText(i.minClearanceMm, 4);
+            if (at) text += ` (${at.netA} – ${at.netB} on ${at.layer} at ${fixed(at.x, 2)}, ${fixed(at.y, 2)})`;
+            return text;
+        }
+
+        function conductorWidth(i) {
+            if (i.minConductorUm === null || i.minConductorUm === undefined) return null;
+            const at = i.minConductorAt;
+            let text = umText(i.minConductorUm);
+            if (at) {
+                const kind = at.kind === 'REGION_NECK' ? 'a neck in a pour' : 'a stroke';
+                text += ` (${kind} on ${at.layer} at ${fixed(at.x, 2)}, ${fixed(at.y, 2)})`;
+            }
+            return text;
+        }
+
+        // "on top copper at 12.34, 5.67" — where a figure was measured, when the server says.
+        function placeOf(at) {
+            if (!at) return '';
+            const on = at.layer ? ` on ${at.layer}` : '';
+            return `${on} at ${fixed(at.x, 2)}, ${fixed(at.y, 2)}`;
+        }
+
+        // A board minimum with the place it occurs. The checks look as far as the board, so a null
+        // minimum means there was nothing to measure — one net on the layer, no copper, no hole —
+        // and not that the answer is merely large. Whether a value is enough is the fabricator's
+        // rule, never assumed here.
+        function minWithPlace(mm, at) {
+            if (mm === null || mm === undefined) return null;
+            const where = placeOf(at);
+            return mmText(mm, 4) + (where ? ` (${where.trim()})` : '');
+        }
+
+        // Floating copper: pieces nothing connects to — no pad, plated hole or mask opening. It is
+        // left out of the conductor width and the clearance. null when the set has no drill.
+        function floatingCopper(i) {
+            const n = i.floatingCopperCount;
+            if (n === null || n === undefined) return null;
+            return n === 0 ? 'None' : `${n} piece${n === 1 ? '' : 's'} (see DFM findings)`;
+        }
+
+        function holeSpacing(i) {
+            const text = minWithPlace(i.minHoleSpacingMm, i.minHoleSpacingAt);
+            if (!i.overlappingHoles) return text;
+            const overlapping = `${i.overlappingHoles} overlapping pair${i.overlappingHoles === 1 ? '' : 's'}`;
+            return text ? `${text}; ${overlapping}` : overlapping;
+        }
+
+        function viaInPad(i) {
+            if (i.hasViaInPad === null || i.hasViaInPad === undefined) return null;
+            if (!i.hasViaInPad) return 'No';
+            const where = side(i.viaInPadSide);
+            const n = i.viaInPadCount ? ` (${i.viaInPadCount}${where ? ', ' + where : ''})` : '';
+            return `Yes${n} — needs filled & capped vias (IPC-4761 Type VII)`;
+        }
+
+        // Annular ring — the copper between a drilled hole and the edge of its pad, at its worst
+        // on the board. null means the set had no copper or no drill to judge from. The number is
+        // the measurement and whether it is enough is a fabricator's rule, so no verdict is given;
+        // a breakout is a geometric fact (the hole's edge crosses the pad's) and is said.
+        function annularRing(i) {
+            if (i.minAnnularRingMm === null || i.minAnnularRingMm === undefined) return null;
+            const where = placeOf(i.minAnnularRingAt);
+            const mm = mmText(i.minAnnularRingMm, 3) + (where ? ` (${where.trim()})` : '');
+            return i.annularRingBreakout ? `${mm} — a hole breaks out of its pad` : mm;
+        }
+
+        // How the files write their numbers — "4:3, leading zeros suppressed". A group has no single
+        // format either because nothing stated one or because the files disagree, and those read
+        // very differently to whoever has to quote the board, so they are never both an em-dash.
+        function formatOf(single, all) {
+            if (single) return single.text;
+            if (!all || all.length === 0) return null;
+            return 'Mixed — ' + all.map(formatDigits).join(', ') + ' (see Layers)';
+        }
+
+        /** The compact form, as the layer table shows it: "4:6 mm". */
+        const formatDigits = f => f.digits + ' ' + (f.unit === 'INCH' ? 'inch' : 'mm');
+
+        // The drill program is expected to be stated in the same terms as the artwork; a unit
+        // mismatch between the two is what a fabricator asks you to fix.
+        function formatsAligned(i) {
+            if (i.formatConsistent === null || i.formatConsistent === undefined) return null;
+            if (i.formatConsistent) return 'Yes';
+            const g = i.gerberFormat, d = i.drillFormat;
+            if (g && d && g.unit !== d.unit) return 'No — the drill file is in different units';
+            return 'No — the files do not agree on one format';
+        }
+
+        function refreshPcbInfoPanel() {
+            const el = document.getElementById('pcbinfo-content');
+            if (!pcbInfo) {
+                el.innerHTML = `<div class="pcbinfo-intro">${analysisRun
+                    ? 'Running the board checks… The results appear here when they are done.' : 'No PCB information.'}</div>`;
+                return;
+            }
+            const i = pcbInfo;
+            const b = i.bounds;
+
+            const board = [
+                infoRow('Board width', fixed(i.sizeX, 3), 'mm'),
+                infoRow('Board height', fixed(i.sizeY, 3), 'mm'),
+                infoRow('Copper layers', i.copperLayers),
+                infoRow('Min track width', umText(i.minTrackUm)),
+                infoRow('Min conductor width', conductorWidth(i), null, beta(i, 'minConductorUm')),
+                infoRow('Min clearance', clearance(i), null, beta(i, 'minClearanceMm')),
+                infoRow('Min drill diameter', mmText(i.minDrillMm, 3)),
+                infoRow('Min slot width', mmText(i.minSlotMm, 3)),
+                infoRow('Soldermask', side(i.solderMaskSide)),
+                infoRow('Silkscreen', side(i.silkscreenSide)),
+                infoRow('Stencil needed', side(i.stencilSide)),
+                infoRow('Has outline', yesNo(i.hasOutline)),
+                infoRow('Has copper', yesNo(i.hasCopper)),
+                infoRow('Has drill', yesNo(i.hasDrill)),
+                infoRow('Via in pad', viaInPad(i)),
+                infoRow('Min annular ring', annularRing(i)),
+                infoRow('Floating copper', floatingCopper(i), null, beta(i, 'floatingCopperCount')),
+                infoRow('Min copper to edge', minWithPlace(i.minEdgeClearanceMm, i.minEdgeClearanceAt), null, beta(i, 'minEdgeClearanceMm')),
+                infoRow('Min hole to copper', minWithPlace(i.minDrillClearanceMm, i.minDrillClearanceAt), null, beta(i, 'minDrillClearanceMm')),
+                infoRow('Min hole to hole', holeSpacing(i), null, beta(i, 'minHoleSpacingMm')),
+            ];
+
+            // Every DFM finding with a place, worst first per check: what the minima above are the
+            // head of. mil alongside mm, because fabricators quote in both. A row is a link to its
+            // place: clicking it opens the layer view there (see locateFinding).
+            const findings = (i.dfmFindings || []).map(f => `<tr class="dfm-row" title="Show in the layer view"
+                        data-layer="${escapeHtml(f.layer || '')}" data-x="${f.x}" data-y="${f.y}">
+                    <td>${escapeHtml(f.check)}</td>
+                    <td>${escapeHtml(f.layer || '—')}</td>
+                    ${f.valueMm === null || f.valueMm === undefined
+                        ? '<td class="num absent">—</td><td class="num absent">—</td>'
+                        : `<td class="num">${fixed(f.valueMm, 4)}</td><td class="num">${fixed(f.valueMm / 0.0254, 2)}</td>`}
+                    <td class="num">${fixed(f.x, 3)}</td>
+                    <td class="num">${fixed(f.y, 3)}</td>
+                    <td>${escapeHtml(f.detail || '')}</td>
+                </tr>`).join('');
+            const findingsSection = findings
+                ? `<div class="pcbinfo-section"><h3>DFM findings <span class="beta">BETA</span></h3><div class="pcbinfo-table-wrap">
+                    <table class="pcbinfo-table" id="dfm-findings">
+                        <thead><tr><th>Check</th><th>Layer</th><th>mm</th><th>mil</th><th>X (mm)</th><th>Y (mm)</th><th>Detail</th></tr></thead>
+                        <tbody>${findings}</tbody>
+                    </table></div></div>`
+                : '';
+
+            // The board is measured in the files' own coordinate space; the origin is wherever the
+            // CAD tool left it, so the extents are worth showing rather than just the size.
+            const extents = b ? [
+                infoRow('Min X', fixed(b.minX, 3), 'mm'),
+                infoRow('Min Y', fixed(b.minY, 3), 'mm'),
+                infoRow('Max X', fixed(b.maxX, 3), 'mm'),
+                infoRow('Max Y', fixed(b.maxY, 3), 'mm'),
+            ] : [infoRow('Extents', null)];
+
+            const source = [
+                infoRow('Generation software', i.generationSoftware),
+                infoRow('Project', i.projectId),
+                infoRow('Created', i.creationDate),
+                infoRow('Part', i.part),
+                infoRow('Gerber format', formatOf(i.gerberFormat, i.gerberFormats)),
+                infoRow('Drill format', formatOf(i.drillFormat, i.drillFormats)),
+                infoRow('Formats aligned', formatsAligned(i)),
+            ];
+
+            // A layer is a function, a side, and — for inner copper alone — a stack-up index.
+            // Anything else shown here would be a restatement of those three that can drift from
+            // them: the old "Layer" column carried a label, and a .GTL retyped as silkscreen still
+            // read "top copper".
+            const rows = (i.layers || []).map(l => {
+                const lb = l.bounds;
+                const cell = (v) => v === null || v === undefined
+                    ? `<td class="num absent">—</td>` : `<td class="num">${escapeHtml(v)}</td>`;
+                return `<tr>
+                    <td>${escapeHtml(l.file)}</td>
+                    <td>${escapeHtml(l.function)}</td>
+                    <td>${escapeHtml(SIDE_LABELS[l.side] || l.side)}</td>
+                    ${cell(l.number)}
+                    ${cell(lb ? fixed(lb.width, 3) : null)}
+                    ${cell(lb ? fixed(lb.height, 3) : null)}
+                    ${cell(fixed(l.minTrackUm, 1))}
+                    ${cell(fixed(l.minConductorUm, 1))}
+                    ${cell(fixed(l.minClearanceMm, 4))}
+                    ${cell(fixed(l.minEdgeClearanceMm, 4))}
+                    ${cell(fixed(l.minDrillClearanceMm, 4))}
+                    ${cell(l.floatingCopper)}
+                    ${cell(fixed(l.minDrillMm, 3))}
+                    ${cell(fixed(l.minSlotMm, 3))}
+                    ${l.format ? `<td>${escapeHtml(formatDigits(l.format))}</td>`
+                               : '<td class="absent">—</td>'}
+                    <td>${l.hasGeometry === null || l.hasGeometry === undefined ? '—' : yesNo(l.hasGeometry)}</td>
+                </tr>`;
+            }).join('');
+
+            el.innerHTML = infoSection('Board', board)
+                + infoSection('Extents', extents)
+                + infoSection('Source', source, true)
+                + `<div class="pcbinfo-section"><h3>Layers</h3><div class="pcbinfo-table-wrap">
+                    <table class="pcbinfo-table">
+                        <thead><tr>
+                            <th>File</th><th>Function</th><th>Side</th><th>Layer #</th>
+                            <th>Width (mm)</th><th>Height (mm)</th>
+                            <th>Min track (µm)</th><th>Min conductor (µm) <span class="beta">BETA</span></th>
+                            <th>Min clearance (mm) <span class="beta">BETA</span></th>
+                            <th>To edge (mm) <span class="beta">BETA</span></th>
+                            <th>Hole to copper (mm) <span class="beta">BETA</span></th>
+                            <th>Floating <span class="beta">BETA</span></th>
+                            <th>Min drill (mm)</th><th>Min slot (mm)</th><th>Format</th><th>Draws</th>
+                        </tr></thead>
+                        <tbody>${rows}</tbody>
+                    </table></div></div>`
+                + findingsSection;
+            el.querySelectorAll('tr.dfm-row').forEach(tr => tr.addEventListener('click', () =>
+                locateFinding(tr.dataset.layer, Number(tr.dataset.x), Number(tr.dataset.y))));
+        }
+
+        // ===== Warnings =====
+        function warningCount() {
+            return (warnings || []).reduce((n, w) => n + (w.messages ? w.messages.length : 0), 0);
+        }
+
+        function renderWarningsTab() {
+            const tab = document.getElementById('warnings-tab');
+            if (!tab) return;
+            const total = warningCount();
+            if (total === 0) {
+                tab.disabled = true;
+                tab.style.opacity = '0.4';
+                tab.classList.remove('has-warnings');
+                tab.textContent = 'Warnings';
+                return;
+            }
+            tab.disabled = false;
+            tab.style.opacity = '1';
+            tab.classList.add('has-warnings');
+            tab.textContent = `Warnings (${total})`;
+        }
+
+        function refreshWarningsPanel() {
+            const el = document.getElementById('warnings-content');
+            if (!el) return;
+            if (!warnings || warnings.length === 0) {
+                el.innerHTML = '<div class="warnings-intro">No warnings.</div>';
+                return;
+            }
+            el.innerHTML = warnings.map(w => {
+                const msgs = w.messages || [];
+                const items = msgs.map(m => `<li>${escapeHtml(m)}</li>`).join('');
+                return `<div class="warnings-file">
+                    <div class="warnings-file-name">
+                        ${escapeHtml(w.file)}
+                        <span class="warnings-file-count">${msgs.length} issue${msgs.length !== 1 ? 's' : ''}</span>
+                    </div>
+                    <ul class="warnings-list">${items}</ul>
+                </div>`;
+            }).join('');
+        }
+
+        function refreshCentroidTable() {
+            const search = (document.getElementById('centroid-search')?.value || '').toLowerCase();
+            let filtered = components.filter(c =>
+                !search ||
+                c.refdes.toLowerCase().includes(search) ||
+                (c.value || '').toLowerCase().includes(search) ||
+                (c.footprint || '').toLowerCase().includes(search)
+            );
+
+            filtered.sort((a, b) => {
+                const dir = centroidSortAsc ? 1 : -1;
+                const va = a[centroidSortCol] ?? '', vb = b[centroidSortCol] ?? '';
+                if (centroidSortCol === 'refdes') {
+                    return dir * va.localeCompare(vb, undefined, {numeric: true});
+                }
+                if (typeof va === 'number') return dir * (va - vb);
+                return dir * String(va).localeCompare(String(vb));
+            });
+
+            const countEl = document.getElementById('centroid-toolbar-count');
+            if (countEl) countEl.textContent = filtered.length === components.length
+                ? `${components.length} component${components.length !== 1 ? 's' : ''}`
+                : `${filtered.length} of ${components.length} components`;
+
+            document.querySelectorAll('.centroid-table thead th[data-col]').forEach(th => {
+                th.classList.remove('sorted-asc', 'sorted-desc');
+                if (th.dataset.col === centroidSortCol) {
+                    th.classList.add(centroidSortAsc ? 'sorted-asc' : 'sorted-desc');
+                }
+            });
+
+            const tbody = document.getElementById('centroid-tbody');
+            tbody.innerHTML = filtered.map((c, i) => {
+                const sideClass = (c.side || '').toLowerCase() === 'top' ? 'side-top' : 'side-bottom';
+                return `<tr>
+                    <td class="centroid-num">${i + 1}</td>
+                    <td><span class="centroid-refdes-pill ${sideClass}">${escapeHtml(c.refdes)}</span></td>
+                    <td>${escapeHtml(c.side || '')}</td>
+                    <td>${escapeHtml(c.value || '—')}</td>
+                    <td>${escapeHtml(c.footprint || '—')}</td>
+                    <td>${c.x.toFixed(4)}</td>
+                    <td>${c.y.toFixed(4)}</td>
+                    <td>${c.rotation}°</td>
+                    <td>${escapeHtml(c.mountType || '')}</td>
+                </tr>`;
+            }).join('');
+        }
+
+        function filterCentroidTable() { refreshCentroidTable(); }
+
+        function sortCentroidTable(col) {
+            centroidSortAsc = centroidSortCol === col ? !centroidSortAsc : true;
+            centroidSortCol = col;
+            refreshCentroidTable();
+        }
+
+        function escapeHtml(s) {
+            return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+        }
+
+        function exportCentroidCsv() {
+            if (!components || components.length === 0) return;
+            const sorted = [...components].sort((a, b) =>
+                a.refdes.localeCompare(b.refdes, undefined, {numeric: true}));
+            const lines = ['Designator,Value,Footprint,MountType,X_mm,Y_mm,Rotation_deg,Side'];
+            for (const c of sorted) {
+                lines.push([c.refdes, c.value, c.footprint, c.mountType,
+                    c.x.toFixed(4), c.y.toFixed(4), c.rotation, c.side
+                ].map(v => `"${String(v).replace(/"/g,'""')}"`).join(','));
+            }
+            const blob = new Blob([lines.join('\r\n')], {type: 'text/csv'});
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            const base = (projectName || 'board').replace(/[^a-zA-Z0-9._-]/g, '_');
+            a.download = `${base}-centroid.csv`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(url);
+        }
+
+        // ===== Layer sheet (phone) =====
+        // The head of the sidebar is the sheet's handle: a tap toggles it, a swipe up opens it and
+        // a swipe down closes it. Controls inside the head (the select-all box, Top/Bot) keep
+        // their own clicks. Nothing here runs in the desktop layout, where the sidebar is a column.
+        (function initLayerSheet() {
+            const sidebar = document.getElementById('sidebar');
+            const head = document.getElementById('sidebar-head');
+            if (!sidebar || !head) return;
+            const SWIPE_PX = 36;
+            let drag = null, swiped = false;
+
+            function setOpen(open) {
+                sidebar.classList.toggle('open', open);
+                head.setAttribute('aria-expanded', String(open));
+            }
+            head.addEventListener('click', (e) => {
+                if (!phoneLayout.matches) return;
+                if (e.target.closest('button, input, select, a')) return;
+                if (swiped) { swiped = false; return; }   // the swipe already decided
+                setOpen(!sidebar.classList.contains('open'));
+            });
+            head.addEventListener('pointerdown', (e) => {
+                if (!phoneLayout.matches || e.target.closest('button, input, select, a')) return;
+                drag = {id: e.pointerId, y: e.clientY};
+                swiped = false;
+                head.setPointerCapture(e.pointerId);
+            });
+            head.addEventListener('pointermove', (e) => {
+                if (!drag || e.pointerId !== drag.id) return;
+                const dy = e.clientY - drag.y;
+                if (dy > SWIPE_PX) { setOpen(false); swiped = true; drag = null; }
+                else if (dy < -SWIPE_PX) { setOpen(true); swiped = true; drag = null; }
+            });
+            const stop = (e) => { if (drag && e.pointerId === drag.id) drag = null; };
+            head.addEventListener('pointerup', stop);
+            head.addEventListener('pointercancel', stop);
+            // Back on a wide screen the sidebar is a column again and "open" means nothing.
+            phoneLayout.addEventListener('change', () => { if (!phoneLayout.matches) setOpen(false); });
+            window.toggleLayerSheet = () => setOpen(!sidebar.classList.contains('open'));
+        })();
+
+        // ===== Sidebar resize =====
+        (function initSidebarResize() {
+            const sidebar = document.querySelector('.sidebar');
+            const resizer = document.getElementById('sidebar-resizer');
+            const MIN = 180, MAX = 600;
+            const stored = parseInt(localStorage.getItem('gerber-viewer-sidebar-width'), 10);
+            if (!isNaN(stored) && stored >= MIN && stored <= MAX) {
+                sidebar.style.width = stored + 'px';
+            }
+            let dragging = false;
+            resizer.addEventListener('mousedown', (e) => {
+                dragging = true;
+                resizer.classList.add('dragging');
+                document.body.classList.add('resizing-sidebar');
+                e.preventDefault();
+            });
+            document.addEventListener('mousemove', (e) => {
+                if (!dragging) return;
+                const rect = sidebar.getBoundingClientRect();
+                let w = e.clientX - rect.left;
+                if (w < MIN) w = MIN;
+                if (w > MAX) w = MAX;
+                sidebar.style.width = w + 'px';
+            });
+            document.addEventListener('mouseup', () => {
+                if (!dragging) return;
+                dragging = false;
+                resizer.classList.remove('dragging');
+                document.body.classList.remove('resizing-sidebar');
+                localStorage.setItem('gerber-viewer-sidebar-width', parseInt(sidebar.style.width, 10));
+            });
+        })();
+
+        // ===== Theme toggle =====
+        function toggleTheme() {
+            const isDark = document.body.classList.toggle('dark');
+            document.body.classList.toggle('light', !isDark);
+            localStorage.setItem('gerber-viewer-theme', isDark ? 'dark' : 'light');
+            updateThemeIcon();
+        }
+
+        function updateThemeIcon() {
+            const isDark = document.body.classList.contains('dark');
+            const rays = document.getElementById('theme-icon-rays');
+            if (rays) rays.style.display = isDark ? '' : 'none';
+        }
+
+        function applyStoredTheme() {
+            const stored = localStorage.getItem('gerber-viewer-theme');
+            let isDark;
+            if (stored) {
+                isDark = stored === 'dark';
+            } else {
+                isDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+            }
+            document.body.classList.toggle('dark', isDark);
+            document.body.classList.toggle('light', !isDark);
+            updateThemeIcon();
+        }
+        applyStoredTheme();
+        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+            if (!localStorage.getItem('gerber-viewer-theme')) applyStoredTheme();
+        });
+
+        // ===== Init: show recent projects =====
+        (async function init() {
+            updateTransform();
+            try {
+                const projects = await listProjects();
+                if (projects.length > 0) {
+                    const section = document.getElementById('recent-section');
+                    const list = document.getElementById('recent-list');
+                    section.classList.remove('hidden');
+                    list.innerHTML = projects.map(p => {
+                        const date = new Date(p.timestamp).toLocaleDateString();
+                        return `<div class="recent-item" onclick="reopenProject(${p.id})">
+                            <span>${p.name}</span>
+                            <span class="date">${date}</span>
+                        </div>`;
+                    }).join('');
+                }
+            } catch (e) { console.warn('IndexedDB not available', e); }
+        })();
+    </script>
+</body>
+</html>
