@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Delta Gerber — WebGL viewer</title>
+<style>
+  :root { color-scheme: dark; font: 13px/1.4 system-ui, sans-serif; }
+  body { margin: 0; display: grid; grid-template-columns: 260px 1fr; height: 100vh; background: #121215; color: #ddd; }
+  aside { padding: 12px; overflow: auto; border-right: 1px solid #2a2a30; }
+  main { position: relative; }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  h1 { font-size: 15px; margin: 0 0 10px; }
+  button { background: #2a2a32; color: #ddd; border: 1px solid #3a3a44; border-radius: 4px; padding: 4px 8px; cursor: pointer; }
+  button.on { background: #3d5afe; border-color: #3d5afe; color: #fff; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  label.layer { display: flex; align-items: center; gap: 6px; padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+  #drop { position: absolute; inset: 0; display: grid; place-items: center; color: #888; pointer-events: none; }
+  #stats { position: absolute; right: 8px; bottom: 8px; background: #000a; padding: 4px 8px; border-radius: 4px; font: 12px ui-monospace, monospace; }
+  #coords { position: absolute; left: 8px; bottom: 8px; background: #000a; padding: 4px 8px; border-radius: 4px; font: 12px ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Delta Gerber · WebGL</h1>
+  <div class="row">
+    <input type="file" id="file" accept=".zip" hidden>
+    <button id="open">Open ZIP…</button>
+    <button id="example">Try example</button>
+  </div>
+  <div class="row" id="modes">
+    <button data-mode="layers" class="on">All layers</button>
+    <button data-mode="top">Top</button>
+    <button data-mode="bottom">Bottom</button>
+  </div>
+  <div id="layers"></div>
+  <p id="info" style="color:#888"></p>
+</aside>
+<main>
+  <canvas id="c"></canvas>
+  <div id="drop">Drop a Gerber ZIP here</div>
+  <div id="coords"></div>
+  <div id="stats"></div>
+</main>
+<script type="module">
+import { GerberGLViewer, parseScene } from './delta-gerber-gl.js';
+
+const canvas = document.getElementById('c');
+const viewer = new GerberGLViewer(canvas);
+window.viewer = viewer; // for debugging / benchmarking from the console
+
+// ----- ZIP → request body (same protocol as the SVG viewer's /api/gerber/render) -----
+async function inflate(data) {
+  const ds = new DecompressionStream('deflate-raw');
+  const out = new Response(new Blob([data]).stream().pipeThrough(ds));
+  return new Uint8Array(await out.arrayBuffer());
+}
+async function extractZip(buf) {
+  // Read the central directory, so data-descriptor entries have reliable sizes.
+  const v = new DataView(buf);
+  let eocd = -1;
+  for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 65557); i--) {
+    if (v.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('Not a ZIP file');
+  const count = v.getUint16(eocd + 10, true);
+  let p = v.getUint32(eocd + 16, true);
+  const files = [];
+  for (let n = 0; n < count; n++) {
+    const method = v.getUint16(p + 10, true);
+    const size = v.getUint32(p + 20, true);
+    const nameLen = v.getUint16(p + 28, true), extraLen = v.getUint16(p + 30, true), commentLen = v.getUint16(p + 32, true);
+    const local = v.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(new Uint8Array(buf, p + 46, nameLen));
+    p += 46 + nameLen + extraLen + commentLen;
+    if (name.endsWith('/') || name.includes('__MACOSX')) continue;
+    const start = local + 30 + v.getUint16(local + 26, true) + v.getUint16(local + 28, true);
+    const raw = new Uint8Array(buf, start, size);
+    const data = method === 0 ? raw : method === 8 ? await inflate(raw) : null;
+    const short = name.split('/').pop();
+    if (data && short && !short.startsWith('.')) files.push({ name: short, content: new TextDecoder().decode(data) });
+  }
+  return files;
+}
+function detectFileType(name, content) {
+  const lower = name.toLowerCase();
+  // Drawings often travel with the Gerbers, and a PDF's binary data can hold any marker below.
+  if (content.startsWith('%PDF') || /\.(pdf|png|jpe?g|zip|docx?|xlsx?|step|stp|dxf|dwg)$/.test(lower)) return 'unknown';
+  if (['.drl', '.xln', '.exc', '.ncd', '.drd'].some((e) => lower.endsWith(e))) return 'drill';
+  if (content.includes('M48') || content.includes('T01C')) return 'drill';
+  if (content.includes('%FS') || content.includes('%MO') || content.includes('G04') || content.includes('%ADD')) return 'gerber';
+  return 'unknown';
+}
+function requestBody(files) {
+  const enc = new TextEncoder();
+  const parts = [];
+  for (const f of files) {
+    const type = detectFileType(f.name, f.content);
+    if (type === 'unknown') continue;
+    const bytes = enc.encode(f.content);
+    parts.push(enc.encode(`FILE\t${f.name}\t${type}\tAUTO\t${bytes.length}\t\n`), bytes, enc.encode('\n'));
+  }
+  return new Blob(parts);
+}
+
+async function loadZip(buf) {
+  const info = document.getElementById('info');
+  info.textContent = 'Building scene…';
+  const t0 = performance.now();
+  const files = await extractZip(buf);
+  const res = await fetch('/api/gerber/scene', { method: 'POST', body: requestBody(files) });
+  if (!res.ok) throw new Error(await res.text());
+  const sceneBuf = await res.arrayBuffer();
+  const t1 = performance.now();
+  const scene = parseScene(sceneBuf);
+  viewer.setScene(scene);
+  document.getElementById('drop').style.display = 'none';
+  const caps = scene.layers.reduce((s, l) => s + l.capsules.length / 5, 0);
+  const fans = scene.layers.reduce((s, l) => s + l.fan.length / 6, 0);
+  info.textContent = `${scene.layers.length} layers · ${(sceneBuf.byteLength / 1024).toFixed(0)} KiB · `
+    + `${caps.toLocaleString()} capsules · ${fans.toLocaleString()} triangles · server ${(t1 - t0).toFixed(0)} ms`;
+  buildLayerList();
+}
+
+function buildLayerList() {
+  const el = document.getElementById('layers');
+  el.innerHTML = '';
+  for (const l of viewer.getLayers()) {
+    if (l.kind === 'board') continue;
+    const row = document.createElement('label');
+    row.className = 'layer';
+    row.title = `${l.name} (${l.layerType})`;
+    row.innerHTML = `<input type="checkbox" ${l.visible ? 'checked' : ''}><span class="dot" style="background:${l.color}"></span><span></span>`;
+    row.lastChild.textContent = l.name;
+    row.firstChild.onchange = (e) => viewer.setLayerVisible(l.id, e.target.checked);
+    el.appendChild(row);
+  }
+}
+
+document.getElementById('open').onclick = () => document.getElementById('file').click();
+document.getElementById('file').onchange = async (e) => { if (e.target.files[0]) loadZip(await e.target.files[0].arrayBuffer()); };
+document.getElementById('example').onclick = async () => loadZip(await (await fetch('/api/gerber/nucleo-l031k6-example.zip')).arrayBuffer());
+document.body.ondragover = (e) => e.preventDefault();
+document.body.ondrop = async (e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) loadZip(await f.arrayBuffer()); };
+for (const b of document.querySelectorAll('#modes button')) {
+  b.onclick = () => {
+    document.querySelectorAll('#modes button').forEach((x) => x.classList.toggle('on', x === b));
+    viewer.setMode(b.dataset.mode);
+  };
+}
+canvas.addEventListener('pointermove', (e) => {
+  if (!viewer.scene) return;
+  const r = canvas.getBoundingClientRect();
+  const [x, y] = viewer.screenToWorld(e.clientX - r.left, e.clientY - r.top);
+  document.getElementById('coords').textContent =
+    `X ${(x + viewer.scene.origin[0]).toFixed(3)}  Y ${(y + viewer.scene.origin[1]).toFixed(3)} mm`;
+});
+setInterval(() => {
+  document.getElementById('stats').textContent =
+    `frame ${viewer.stats.lastFrameMs.toFixed(1)} ms · ${viewer.stats.drawCalls} draws`;
+}, 250);
+</script>
+</body>
+</html>

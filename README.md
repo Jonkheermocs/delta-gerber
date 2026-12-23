@@ -854,6 +854,82 @@ and a host application can call `GerberViewerServer.exportStep(body, thicknessMm
 viewer's own request body. A set with neither a profile layer nor copper has no board edge: the
 endpoint answers `422` and the method returns `null`.
 
+## WebGL Rendering
+
+> **[Try the demo](https://jonkheermocs.github.io/delta-gerber/)**: the same boards drawn with SVG and
+> with WebGL, a toggle between them, and a button that measures both. It is built by `demo/build.mjs`.
+
+This work is in a fork. To use it in place of the released library, change only the dependency; the
+Java packages and every public method are the same:
+
+```xml
+<repositories>
+    <repository>
+        <id>jitpack.io</id>
+        <url>https://jitpack.io</url>
+    </repository>
+</repositories>
+
+<dependency>
+    <groupId>com.github.Jonkheermocs</groupId>
+    <artifactId>delta-gerber</artifactId>
+    <version>1.8.14-webgl.1</version>
+</dependency>
+```
+
+Remove the `com.deltaproto:delta-gerber` dependency when adding this one: both hold the same classes.
+
+For large boards the SVG path gets slow in the browser: the DOM has to be parsed, laid out and
+re-rasterised on every pan and zoom. `renderer.webgl.WebGLSceneExporter` packs a layer set into a
+compact binary *scene* instead, and `delta-gerber-gl.js` (no dependencies, WebGL2) draws it on the GPU.
+
+```java
+byte[] scene = new WebGLSceneExporter().export(layers);   // same List<Layer> as MultiLayerSVGRenderer
+// serve as application/octet-stream
+```
+
+```js
+import { GerberGLViewer, loadScene } from './delta-gerber-gl.js';
+const viewer = new GerberGLViewer(document.querySelector('canvas'));   // wheel/drag/pinch built in
+viewer.setScene(await loadScene('/api/gerber/scene', { method: 'POST', body }));
+viewer.setMode('top');                       // 'layers' | 'top' | 'bottom'
+viewer.setLayerVisible('top_layer.gbr', false);
+viewer.setLayerStyle('top_layer.gbr', { color: '#ff0000', opacity: 0.6 });
+```
+
+The bundled server exposes `POST /api/gerber/scene` (same request body as `/api/gerber/render`) and a
+demo page at http://localhost:9380/webgl.html.
+
+The main viewer (`index.html`) draws with WebGL by default and has an **SVG / WebGL** toggle beside the
+zoom buttons. It falls back to SVG when WebGL2 is unavailable or the server answers with SVG.
+
+A host that serves `GerberViewerServer.getIndexHtml()` and answers its `POST /render` with
+`GerberViewerServer.renderToJson(body)` needs no change to get this. The page carries the WebGL module
+itself, and says what it wants in a last line of the request body
+(`OPTIONS\trenderer=webgl\tanalysis=later`), which `renderToJson(body)` reads. The board is shown as
+soon as it is drawn; a second request to `/render`, with `analysis=only`, then fills in the PCB
+Information tab. A body without that line is answered exactly as before. If the host's content security
+policy forbids `blob:` scripts, serve `/web/delta-gerber-gl.js` from the jar and set
+`window.GERBER_GL_URL` to it; otherwise the viewer stays on SVG. Scenes are large (tens of MB on a
+dense board), so compress the responses.
+
+How it works:
+
+- **Exporter (Java).** Each layer becomes a sequence of *runs* — consecutive objects of one polarity —
+  holding two primitives: **capsules** `(x1,y1,x2,y2,r)` for everything round (circle flashes,
+  round-aperture draws and arcs, obrounds, drill hits and slots), and **fans** for polygon rings
+  (regions, rectangles, polygons, macros, apertures with holes), outlines counter-clockwise and
+  holes clockwise. Curves are flattened to 1 µm; coordinates are float32 relative to the set's centre.
+- **Pass A, per layer, into a 4× MSAA single-channel mask.** Runs are drawn in order, dark writing 1 and
+  clear writing 0. Capsules are instanced quads whose fragment shader evaluates the exact distance
+  to the segment (alpha-to-coverage anti-aliasing), so circles stay round at any zoom. Fans use
+  stencil-then-cover: front faces increment and back faces decrement the stencil (the winding
+  number), then a cover draw fills where it is non-zero — concave rings, cut-ins and holes with no
+  CPU triangulation, two draw calls per run however many polygons it holds.
+- **Pass B, compositing.** "All layers" tints and stacks the masks; "top"/"bottom" combine board,
+  copper, soldermask, silkscreen, paste and drill masks in one shader, matching the realistic SVG
+  (bottom mirrored). Masks are cached, so layer toggles and colour changes only re-composite.
+
 ## Aperture Visual Test
 
 The library includes a comprehensive visual test catalog with 127 test cases covering all aperture types, macros, regions, polarity, transforms, and legacy format support.
@@ -866,6 +942,7 @@ The library includes a comprehensive visual test catalog with 127 test cases cov
 - `src/main/java/com/deltaproto/deltagerber/lexer` — Tokenizer for Gerber files
 - `src/main/java/com/deltaproto/deltagerber/model` — Data model for Gerber/drill documents
 - `src/main/java/com/deltaproto/deltagerber/renderer/svg` — SVG rendering engine
+- `src/main/java/com/deltaproto/deltagerber/renderer/webgl` — WebGL scene export (browser side: `src/main/resources/web/delta-gerber-gl.js`)
 - `src/main/java/com/deltaproto/deltagerber/renderer/step` — STEP (ISO 10303-21) solid export
 - `src/main/java/com/deltaproto/deltagerber/web` — Web viewer server
 - `src/main/resources/web` — Web viewer HTML/CSS/JS

@@ -141,6 +141,17 @@
             color: var(--fg-muted); font-variant-numeric: tabular-nums;
         }
 
+        .renderer-toggle {
+            display: flex; background: var(--bg-input); border: 1px solid var(--border);
+            border-radius: 8px; overflow: hidden; margin-right: 4px;
+        }
+        .renderer-toggle button {
+            background: none; border: 0; color: var(--fg-muted); padding: 0 9px; height: 28px;
+            font: inherit; font-size: 0.75rem; cursor: pointer;
+        }
+        .renderer-toggle button[aria-pressed="true"] { background: #2b7fd0; color: #fff; }
+        .renderer-toggle button:disabled { opacity: 0.45; cursor: default; }
+
         /* ===== Layout ===== */
         .main-container { display: flex; flex: 1; overflow: hidden; }
         .sidebar {
@@ -288,6 +299,8 @@
             touch-action: none; user-select: none; -webkit-user-select: none;
         }
         #svg-container:active { cursor: grabbing; }
+        /* The WebGL drawing, under the SVG that carries the overlay marker (or, without WebGL, the board). */
+        #gl-canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
         #svg-content { transform-origin: 0 0; }
         /* An opaque card on top of the grid: the canvas is navy in both themes, and faint,
            translucent text on it read as part of the grid rather than as an invitation. */
@@ -490,6 +503,7 @@
             .zoom-controls { top: 8px; right: 8px; gap: 6px; }
             .zoom-btn { width: 40px; height: 40px; font-size: 1.25rem; }
             .zoom-level { padding: 10px 6px; min-width: 56px; }
+            .renderer-toggle button { height: 38px; }
             .grid-hint { bottom: calc(var(--sheet-peek) + 8px); left: 10px; }
             .drop-zone { padding: 24px 24px; width: min(86vw, 360px); margin-top: calc(var(--sheet-peek) / -2); }
             .drop-zone svg { width: 64px; height: 64px; }
@@ -641,6 +655,10 @@
             </div>
             <div class="viewer-container" id="viewer-container">
                 <div class="zoom-controls">
+                    <div class="renderer-toggle" id="renderer-toggle" role="group" aria-label="Renderer">
+                        <button type="button" data-renderer="svg" title="Draw with SVG">SVG</button>
+                        <button type="button" data-renderer="webgl" title="Draw with WebGL">WebGL</button>
+                    </div>
                     <button class="zoom-btn" id="zoom-out" title="Zoom Out">-</button>
                     <span class="zoom-level" id="zoom-level">100%</span>
                     <button class="zoom-btn" id="zoom-in" title="Zoom In">+</button>
@@ -663,6 +681,7 @@
                     </div>
                 </div>
                 <div id="svg-container">
+                    <canvas id="gl-canvas" class="hidden"></canvas>
                     <div id="svg-content"></div>
                 </div>
             </div>
@@ -712,12 +731,25 @@
         </div>
     </div>
 
+    <script type="text/plain" id="gl-module">__GL_MODULE__</script>
     <script>
         // Where the viewer's API lives — the prefix every endpoint below hangs off. The standalone
         // server answers on /api/gerber; a host application that mounts the API elsewhere sets
         // window.GERBER_API_BASE before this script runs (deltaproto.com puts it behind a tracked,
         // rate-limited /api/gerber/public prefix).
         const API_BASE = window.GERBER_API_BASE || '/api/gerber';
+
+        // The WebGL renderer module: carried by the page itself (getIndexHtml puts it in), or else
+        // the file beside it. A host whose content policy forbids blob: scripts serves the file and
+        // sets window.GERBER_GL_URL. Where it cannot be loaded, or the browser has no WebGL2, the
+        // viewer draws SVG as it always did.
+        function loadGlModule() {
+            const text = document.getElementById('gl-module').textContent;
+            const beside = window.GERBER_GL_URL || './delta-gerber-gl.js';
+            if (window.GERBER_GL_URL || !text.includes('GerberGLViewer')) return import(beside);
+            return import(URL.createObjectURL(new Blob([text], {type: 'text/javascript'})))
+                .catch(() => import(beside));
+        }
 
         // ===== State =====
         let layers = [];
@@ -726,6 +758,9 @@
         let combinedSvg = '';
         let realisticTopSvg = null;
         let realisticBottomSvg = null;
+        let hasTop = false, hasBottom = false;   // which realistic views this set can show
+        let glScene = null;     // the scene being drawn with WebGL, or null when drawing SVG
+        let soloLayer = null;   // index of the layer solo'd by hovering it in the list
         let currentView = 'layers';
         let scale = 1, panX = 0, panY = 0, isPanning = false, startX, startY;
         /** CSS pixels per millimetre at 100% — the SVG is sized in mm, and CSS puts 96 dpi on it. */
@@ -764,6 +799,8 @@
         // ===== Browser-side file type detection (ported from Java) =====
         function detectFileType(name, content) {
             const lower = name.toLowerCase();
+            // Drawings often travel with the Gerbers, and a PDF's binary data can hold any marker below.
+            if (content.startsWith('%PDF') || /\.(pdf|png|jpe?g|zip|docx?|xlsx?|step|stp|dxf|dwg)$/.test(lower)) return 'unknown';
             const drillExts = ['.drl','.xln','.exc','.ncd','.drd'];
             if (drillExts.some(e => lower.endsWith(e))) return 'drill';
             if (lower.endsWith('.txt') && (content.includes('M48') || content.includes('T01C') ||
@@ -946,11 +983,13 @@
         }
 
         // ===== Send files to server for rendering =====
-        function buildLayerBody(files) {
+        /** `options` goes last: a server that does not know it reads the files and stops there. */
+        function buildLayerBody(files, options) {
             const encoder = new TextEncoder();
             const parts = [];
             for (const f of files) {
-                if (f.fileType === 'unknown') continue;
+                // Projects saved before PDFs were recognised still have them down as Gerber.
+                if (f.fileType === 'unknown' || f.content.startsWith('%PDF')) continue;
                 const contentBytes = encoder.encode(f.content);
                 // Only a type the user chose is sent back; everything else is re-classified, so
                 // a set stored before the classifier improved is not stuck with its old answer.
@@ -961,13 +1000,205 @@
                 parts.push(contentBytes);
                 parts.push(encoder.encode('\n'));
             }
+            if (options) parts.push(encoder.encode('OPTIONS\t' + options.join('\t') + '\n'));
             return new Blob(parts);
         }
 
         async function sendRenderRequest(files) {
-            const resp = await fetch(`${API_BASE}/render`, {method: 'POST', body: buildLayerBody(files)});
+            const gl = rendererChoice === 'webgl' ? await glReady : null;
+            const resp = await fetch(`${API_BASE}/render`, {method: 'POST',
+                body: buildLayerBody(files, [`renderer=${gl ? 'webgl' : 'svg'}`, 'analysis=later'])});
             if (!resp.ok) throw new Error('Server error: ' + resp.status);
-            return await resp.json();
+            const data = await resp.json();
+            if (gl && data.scene) {
+                try {
+                    // A loop, not Uint8Array.from(text, fn): on a 40 MB scene that is 0.2 s against 7.
+                    const text = atob(data.scene);
+                    const bytes = new Uint8Array(text.length);
+                    for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+                    data.scene = gl.parseScene(bytes.buffer);
+                } catch (e) {
+                    console.warn('WebGL scene unreadable, drawing SVG instead', e);
+                    glReady = Promise.resolve(null);
+                    syncRendererToggle();
+                    return sendRenderRequest(files);
+                }
+            }
+            return data;
+        }
+
+        // ===== WebGL drawing =====
+        // The canvas fills the viewer and is redrawn at screen resolution for every pan and zoom.
+        // Pan, zoom, fitting, the grid and the DFM marker all keep working in the SVG's frame: with
+        // WebGL the SVG on top is just an empty one with the same viewBox (see glFrameSvg).
+        const glCanvas = document.getElementById('gl-canvas');
+        let glViewer = null;
+        let glReady = (async () => {
+            try {
+                const {GerberGLViewer, parseScene} = await loadGlModule();
+                // No background: the viewer's own canvas colour and grid show through.
+                glViewer = new GerberGLViewer(glCanvas, {interactive: false, background: null});
+                new ResizeObserver(syncGlView).observe(svgContainer);
+                return {parseScene};
+            } catch (e) {
+                console.warn('WebGL unavailable, drawing SVG instead:', e.message);
+                return null;
+            }
+        })();
+
+        // ===== Board analysis =====
+        // The DFM checks take far longer than the drawing on a dense board, so the board is shown
+        // first and they follow. A server that does not know `analysis=later` answers with the
+        // analysis already in the render response, and nothing more is asked of it.
+        let analysisRun = null;     // the pending request, or null
+
+        async function adoptAnalysis(data) {
+            if (analysisRun) analysisRun.abort();
+            analysisRun = null;
+            pcbInfo = data.pcbInfo || null;
+            dfmMarker = null;
+            if (!('pcbInfo' in data)) {
+                const run = analysisRun = new AbortController();
+                const body = buildLayerBody(projectFiles, ['analysis=only']);
+                fetch(`${API_BASE}/render`, {method: 'POST', body, signal: run.signal})
+                    .then(r => { if (!r.ok) throw new Error('Server error: ' + r.status); return r.json(); })
+                    .then(d => { if (analysisRun === run) pcbInfo = d.pcbInfo || null; })
+                    .catch(e => { if (analysisRun === run) console.error('Board analysis failed:', e); })
+                    .finally(() => {
+                        if (analysisRun !== run) return;    // other files were opened meanwhile
+                        analysisRun = null;
+                        showAnalysis();
+                    });
+            }
+            showAnalysis();
+        }
+        function showAnalysis() {
+            renderPcbInfoTab();
+            if (currentView === 'pcbinfo') refreshPcbInfoPanel();
+        }
+
+        // ===== SVG / WebGL toggle =====
+        let rendererChoice = 'webgl';
+        let drawings = {};          // the current files' render responses, by renderer
+        let rendererBusy = false;
+
+        async function syncRendererToggle() {
+            const available = !!await glReady;
+            if (!available) rendererChoice = 'svg';
+            const shown = combinedSvg ? (glScene ? 'webgl' : 'svg') : rendererChoice;
+            document.querySelectorAll('#renderer-toggle button').forEach(b => {
+                const r = b.dataset.renderer;
+                b.setAttribute('aria-pressed', String(r === (rendererBusy ? rendererChoice : shown)));
+                b.disabled = rendererBusy || (r === 'webgl' && !available);
+            });
+        }
+
+        /** Redraw the open files with the other renderer, keeping the view, pan and zoom. */
+        async function setRenderer(choice) {
+            if (rendererBusy || choice === rendererChoice) return;
+            const previous = rendererChoice;
+            rendererChoice = choice;
+            if (!combinedSvg) { syncRendererToggle(); return; }
+            rendererBusy = true;
+            syncRendererToggle();
+            const from = drawings;
+            try {
+                let data = from[choice];
+                if (!data) {
+                    document.getElementById('loading-status').textContent = `Drawing with ${choice === 'svg' ? 'SVG' : 'WebGL'}...`;
+                    loading.classList.remove('hidden');
+                    data = await sendRenderRequest(projectFiles);
+                    if (data.error) throw new Error(data.error);
+                }
+                // Other files or a retyped layer arrived meanwhile: that drawing is the newer one.
+                if (drawings !== from) return;
+                const drawn = ['layers', 'top', 'bottom'].includes(currentView);
+                const frame = () => svgContent.querySelector('svg')?.getAttribute('viewBox')?.split(' ').map(Number);
+                const a = drawn && frame();
+                adoptDrawing(data, from);
+                if (drawn) {
+                    renderSvg();
+                    if (currentView === 'layers') applyLayerVisibility();
+                    // The two drawings are framed differently; hold the board still on screen.
+                    const b = frame();
+                    if (a && b) {
+                        const k = PX_PER_MM * scale;
+                        panX += (viewFlipped() ? a[0] + a[2] - b[0] - b[2] : b[0] - a[0]) * k;
+                        panY += (a[1] + a[3] - b[1] - b[3]) * k;
+                        updateTransform();
+                    }
+                }
+            } catch (e) {
+                console.error('Switching renderer failed:', e);
+                rendererChoice = previous;
+            } finally {
+                loading.classList.add('hidden');
+                rendererBusy = false;
+                syncRendererToggle();
+            }
+        }
+        document.getElementById('renderer-toggle').addEventListener('click', e => {
+            const b = e.target.closest('button');
+            if (b) setRenderer(b.dataset.renderer);
+        });
+        syncRendererToggle();
+
+        /**
+         * Take over a render response's drawing, whichever renderer it is for. `known` holds the
+         * drawings already fetched for the same files; without it the files are new or retyped.
+         */
+        function adoptDrawing(data, known = {}) {
+            drawings = known;
+            drawings[data.scene ? 'webgl' : 'svg'] = data;
+            glScene = data.scene || null;
+            combinedSvg = glScene ? glFrameSvg(glScene) : data.svg;
+            realisticTopSvg = glScene ? (data.realisticTop ? combinedSvg : null) : data.realisticTopSvg;
+            realisticBottomSvg = glScene ? (data.realisticBottom ? combinedSvg : null) : data.realisticBottomSvg;
+            hasTop = !!realisticTopSvg;
+            hasBottom = !!realisticBottomSvg;
+            glCanvas.classList.toggle('hidden', !glScene);
+            soloLayer = null;
+            if (glScene) glViewer.setScene(glScene, {fit: false});
+            syncRendererToggle();
+
+            const enable = (el, on) => { el.disabled = !on; el.style.opacity = on ? 1 : 0.4; };
+            enable(document.querySelector('[data-view="top"]'), hasTop);
+            enable(document.querySelector('[data-view="bottom"]'), hasBottom);
+            enable(document.getElementById('png-top-btn'), hasTop);
+            enable(document.getElementById('png-bot-btn'), hasBottom);
+            // The STEP solid needs the same board outline either realistic side needs.
+            enable(document.getElementById('step-btn'), hasTop || hasBottom);
+        }
+
+        /** An empty SVG framing the scene as the SVG renderer would: file coordinates, 0.5 mm margin. */
+        function glFrameSvg(scene) {
+            const [ox, oy] = scene.origin, [x0, y0, x1, y1] = scene.bounds, m = 0.5;
+            return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${ox + x0 - m} ${oy + y0 - m} `
+                + `${x1 - x0 + 2 * m} ${y1 - y0 + 2 * m}"><g id="viewport"/></svg>`;
+        }
+
+        /** Mode, layer visibility and finish colours. The scene's layers are in the list's order. */
+        function syncGlStyle() {
+            if (!glScene || !['layers', 'top', 'bottom'].includes(currentView)) return;
+            glViewer.setMode(currentView);
+            layers.forEach((l, i) => glViewer.setLayerVisible(i,
+                currentView !== 'layers' || (soloLayer === null ? l.visible : i === soloLayer)));
+            const c = SOLDERMASK_COLORS[selectedSoldermask];
+            glViewer.setOptions({maskColor: c.mask, silkColor: c.silk,
+                paste: pasteShown(), pasteOpacity: pasteView.opacity});
+            syncGlView();
+        }
+
+        /** The pan/zoom transform of the SVG frame, restated as the point at the canvas centre. */
+        function syncGlView() {
+            if (!glScene) return;
+            const [ox, oy] = glScene.origin, [x0, y0, x1, y1] = glScene.bounds, m = 0.5;
+            const rect = svgContainer.getBoundingClientRect();
+            if (!rect.width || !rect.height) return;
+            const pxPerMm = PX_PER_MM * scale;
+            const dx = (rect.width / 2 - panX) / pxPerMm, dy = (rect.height / 2 - panY) / pxPerMm;
+            const mirror = viewFlipped();
+            glViewer.setView({cx: mirror ? x1 + m - dx : x0 - m + dx, cy: y1 + m - dy, pxPerMm, mirror});
         }
 
         // ===== Download realistic view as PNG thumbnail =====
@@ -1203,33 +1434,16 @@
             if (data.error) throw new Error(data.error);
 
             layers = data.layers.map((layer, index) => ({...layer, visible: true, index}));
-            combinedSvg = data.svg;
-            realisticTopSvg = data.realisticTopSvg;
-            realisticBottomSvg = data.realisticBottomSvg;
+            adoptDrawing(data);
             components = data.components || [];
             renderCentroidTable();
             warnings = data.warnings || [];
             renderWarningsTab();
-            pcbInfo = data.pcbInfo || null;
-            dfmMarker = null;
-            renderPcbInfoTab();
+            adoptAnalysis(data);
 
             await adoptLayerTypes(data.layers);
 
             document.getElementById('view-tabs').style.display = 'flex';
-            const topTab = document.querySelector('[data-view="top"]');
-            const botTab = document.querySelector('[data-view="bottom"]');
-            topTab.disabled = !realisticTopSvg; topTab.style.opacity = realisticTopSvg ? 1 : 0.4;
-            botTab.disabled = !realisticBottomSvg; botTab.style.opacity = realisticBottomSvg ? 1 : 0.4;
-            const pngTopBtn = document.getElementById('png-top-btn');
-            const pngBotBtn = document.getElementById('png-bot-btn');
-            pngTopBtn.disabled = !realisticTopSvg; pngTopBtn.style.opacity = realisticTopSvg ? 1 : 0.4;
-            pngBotBtn.disabled = !realisticBottomSvg; pngBotBtn.style.opacity = realisticBottomSvg ? 1 : 0.4;
-            // The STEP solid needs the same board outline either realistic side needs.
-            const stepBtn = document.getElementById('step-btn');
-            const haveOutline = !!(realisticTopSvg || realisticBottomSvg);
-            stepBtn.disabled = !haveOutline; stepBtn.style.opacity = haveOutline ? 1 : 0.4;
-
             currentView = 'layers';
             document.querySelectorAll('.view-tab').forEach(t => t.classList.toggle('active', t.dataset.view === 'layers'));
             document.getElementById('paste-controls').classList.add('hidden');
@@ -1418,6 +1632,7 @@
 
         function applyLayerVisibility() {
             if (currentView !== 'layers') return;
+            syncGlStyle();
             for (const layer of layers) {
                 const el = svgContent.querySelector(`#${CSS.escape(layer.id)}`);
                 if (el) el.setAttribute('display', layer.visible ? 'inline' : 'none');
@@ -1436,6 +1651,8 @@
             if (window.matchMedia('(hover: none)').matches) return;
             // Save current visibility state and solo the hovered layer
             visibilityBeforeHover = layers.map(l => l.visible);
+            soloLayer = index;
+            syncGlStyle();
             for (let i = 0; i < layers.length; i++) {
                 const el = svgContent.querySelector(`#${CSS.escape(layers[i].id)}`);
                 if (el) el.setAttribute('display', i === index ? 'inline' : 'none');
@@ -1444,6 +1661,8 @@
 
         function hoverLayerEnd() {
             if (currentView !== 'layers' || !visibilityBeforeHover) return;
+            soloLayer = null;
+            syncGlStyle();
             // Restore saved visibility state
             for (let i = 0; i < layers.length; i++) {
                 const el = svgContent.querySelector(`#${CSS.escape(layers[i].id)}`);
@@ -1469,27 +1688,11 @@
             typeChangeTimer = setTimeout(async () => {
                 try {
                     const data = await sendRenderRequest(projectFiles);
-                    combinedSvg = data.svg;
-                    realisticTopSvg = data.realisticTopSvg;
-                    realisticBottomSvg = data.realisticBottomSvg;
-                    const topTab = document.querySelector('[data-view="top"]');
-                    const botTab = document.querySelector('[data-view="bottom"]');
-                    topTab.disabled = !realisticTopSvg; topTab.style.opacity = realisticTopSvg ? 1 : 0.4;
-                    botTab.disabled = !realisticBottomSvg; botTab.style.opacity = realisticBottomSvg ? 1 : 0.4;
-                    const pngTopBtn = document.getElementById('png-top-btn');
-                    const pngBotBtn = document.getElementById('png-bot-btn');
-                    pngTopBtn.disabled = !realisticTopSvg; pngTopBtn.style.opacity = realisticTopSvg ? 1 : 0.4;
-                    pngBotBtn.disabled = !realisticBottomSvg; pngBotBtn.style.opacity = realisticBottomSvg ? 1 : 0.4;
-                    const stepBtn = document.getElementById('step-btn');
-                    const haveOutline = !!(realisticTopSvg || realisticBottomSvg);
-                    stepBtn.disabled = !haveOutline; stepBtn.style.opacity = haveOutline ? 1 : 0.4;
+                    adoptDrawing(data);
                     warnings = data.warnings || [];
                     renderWarningsTab();
                     if (currentView === 'warnings') { refreshWarningsPanel(); }
-                    pcbInfo = data.pcbInfo || null;
-                    dfmMarker = null;
-                    renderPcbInfoTab();
-                    if (currentView === 'pcbinfo') { refreshPcbInfoPanel(); }
+                    adoptAnalysis(data);
                     // Picking "Auto" sends AUTO; this is where the detected type comes back. The
                     // server also overrides a drill file typed as anything else.
                     await adoptLayerTypes(data.layers);
@@ -1500,8 +1703,9 @@
             }, 500);
         }
 
-        // ===== SVG rendering =====
+        // ===== Rendering =====
         function renderSvg() {
+            syncGlStyle();
             let svgStr = null;
             if (currentView === 'layers') svgStr = combinedSvg;
             else if (currentView === 'top') svgStr = realisticTopSvg;
@@ -1605,6 +1809,7 @@
             document.querySelectorAll('.sm-swatch').forEach(s =>
                 s.classList.toggle('active', s.dataset.color === name));
             // Recolor the realistic view in place (no server round-trip).
+            syncGlStyle();
             const svg = svgContent.querySelector('svg');
             if (svg) applySoldermaskColor(svg);
         }
@@ -1637,21 +1842,28 @@
         // checkbox's label previews it without committing.
         const pasteView = {shown: false, stencil: false, opacity: 0.85, hover: null};
 
+        /** What lies over the board right now: a hovered label previews its own. */
+        function pasteShown() {
+            if (pasteView.hover !== null) return pasteView.hover;
+            return !pasteView.shown ? 'none' : pasteView.stencil ? 'stencil' : 'paste';
+        }
+
         function applyPasteOverlay(svg) {
             const controls = document.getElementById('paste-controls');
             const paste = svg && svg.querySelector('.pcb-paste');
             const stencil = svg && svg.querySelector('.pcb-stencil');
-            const available = !!paste;
+            const side = currentView === 'top' ? 'PASTE_TOP' : 'PASTE_BOTTOM';
+            const available = glScene ? layers.some(l => l.layerType === side && l.type === 'gerber') : !!paste;
             controls.classList.toggle('unavailable', !available);
             controls.querySelectorAll('input').forEach(i => i.disabled = !available);
             controls.title = available ? '' : 'This side has no paste layer';
+            if (glScene) { syncGlStyle(); return; }
             if (!available) return;
-            const shown = pasteView.shown || pasteView.hover !== null;
-            const asStencil = pasteView.hover !== null ? pasteView.hover === 'stencil' : pasteView.stencil;
-            paste.setAttribute('display', shown && !asStencil ? 'inline' : 'none');
+            const mode = pasteShown();
+            paste.setAttribute('display', mode === 'paste' ? 'inline' : 'none');
             paste.setAttribute('opacity', pasteView.opacity);
             if (stencil) {
-                stencil.setAttribute('display', shown && asStencil ? 'inline' : 'none');
+                stencil.setAttribute('display', mode === 'stencil' ? 'inline' : 'none');
                 stencil.setAttribute('opacity', pasteView.opacity);
             }
         }
@@ -1695,11 +1907,11 @@
         })();
 
         function switchView(view) {
-            if (view === 'top' && !realisticTopSvg) return;
-            if (view === 'bottom' && !realisticBottomSvg) return;
+            if (view === 'top' && !hasTop) return;
+            if (view === 'bottom' && !hasBottom) return;
             if (view === 'centroid' && (!components || components.length === 0)) return;
             if (view === 'warnings' && (!warnings || warnings.length === 0)) return;
-            if (view === 'pcbinfo' && !pcbInfo) return;
+            if (view === 'pcbinfo' && !pcbInfo && !analysisRun) return;
             currentView = view;
             document.querySelectorAll('.view-tab').forEach(t => t.classList.toggle('active', t.dataset.view === view));
             document.getElementById('paste-controls').classList.toggle('hidden', view !== 'top' && view !== 'bottom');
@@ -1844,6 +2056,7 @@
             svgContent.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
             zoomLevel.textContent = Math.round(scale * 100) + '%';
             updateGrid();
+            syncGlView();
         }
 
         /**
@@ -1886,8 +2099,10 @@
         function renderPcbInfoTab() {
             const tab = document.getElementById('pcbinfo-tab');
             if (!tab) return;
-            tab.disabled = !pcbInfo;
-            tab.style.opacity = pcbInfo ? 1 : 0.4;
+            const usable = !!(pcbInfo || analysisRun);
+            tab.disabled = !usable;
+            tab.style.opacity = usable ? 1 : 0.4;
+            tab.textContent = analysisRun ? 'PCB Information (analysing…)' : 'PCB Information';
         }
 
         /** A value cell, or a muted em-dash when the files do not answer the question. */
@@ -2027,7 +2242,11 @@
 
         function refreshPcbInfoPanel() {
             const el = document.getElementById('pcbinfo-content');
-            if (!pcbInfo) { el.innerHTML = '<div class="pcbinfo-intro">No PCB information.</div>'; return; }
+            if (!pcbInfo) {
+                el.innerHTML = `<div class="pcbinfo-intro">${analysisRun
+                    ? 'Running the board checks… The results appear here when they are done.' : 'No PCB information.'}</div>`;
+                return;
+            }
             const i = pcbInfo;
             const b = i.bounds;
 

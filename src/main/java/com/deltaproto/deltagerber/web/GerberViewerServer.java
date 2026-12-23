@@ -17,6 +17,7 @@ import com.deltaproto.deltagerber.parser.GerberParser;
 import com.deltaproto.deltagerber.renderer.svg.LayerPalette;
 import com.deltaproto.deltagerber.renderer.svg.LayerType;
 import com.deltaproto.deltagerber.renderer.svg.MultiLayerSVGRenderer;
+import com.deltaproto.deltagerber.renderer.webgl.WebGLSceneExporter;
 import com.deltaproto.deltagerber.renderer.svg.SilkscreenColor;
 import com.deltaproto.deltagerber.renderer.svg.SoldermaskColor;
 import com.deltaproto.deltagerber.renderer.step.StepExporter;
@@ -45,6 +46,8 @@ import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Simple HTTP server for the Gerber viewer web application.
@@ -64,6 +67,7 @@ public class GerberViewerServer {
 
     private final int port;
     private HttpServer server;
+    private ExecutorService executor;
 
     public GerberViewerServer(int port) {
         this.port = port;
@@ -75,7 +79,11 @@ public class GerberViewerServer {
         server.createContext("/api/gerber/render", new RenderHandler());
         server.createContext("/api/gerber/thumbnail", new ThumbnailHandler());
         server.createContext("/api/gerber/step", new StepHandler());
-        server.setExecutor(null);
+        server.createContext("/api/gerber/scene", new SceneHandler());
+        // More than one: the analysis of a dense board runs for many seconds behind the drawing,
+        // and must not hold up the requests that follow it.
+        executor = Executors.newFixedThreadPool(4);
+        server.setExecutor(executor);
         server.start();
         log.info("Gerber Viewer Server started at http://localhost:{}", port);
     }
@@ -83,6 +91,7 @@ public class GerberViewerServer {
     public void stop() {
         if (server != null) {
             server.stop(0);
+            executor.shutdownNow();
         }
     }
 
@@ -96,6 +105,18 @@ public class GerberViewerServer {
             if (path.equals("/") || path.equals("/index.html")) {
                 String html = getIndexHtml();
                 sendResponse(exchange, 200, "text/html", html);
+            } else if (path.equals("/delta-gerber-gl.js") || path.equals("/webgl.html")) {
+                try (InputStream is = GerberViewerServer.class.getResourceAsStream("/web" + path)) {
+                    if (is == null) {
+                        sendResponse(exchange, 404, "text/plain", "Not Found");
+                        return;
+                    }
+                    byte[] data = is.readAllBytes();
+                    exchange.getResponseHeaders().set("Content-Type",
+                        path.endsWith(".js") ? "text/javascript; charset=utf-8" : "text/html; charset=utf-8");
+                    exchange.sendResponseHeaders(200, data.length);
+                    try (OutputStream os = exchange.getResponseBody()) { os.write(data); }
+                }
             } else if (path.equals("/api/gerber/nucleo-l031k6-example.zip")) {
                 try (InputStream is = GerberViewerServer.class.getResourceAsStream("/web/nucleo-l031k6-example.zip")) {
                     if (is != null) {
@@ -110,6 +131,42 @@ public class GerberViewerServer {
             } else {
                 sendResponse(exchange, 404, "text/plain", "Not Found");
             }
+        }
+    }
+
+    /**
+     * WebGL scene endpoint: the same request body as {@code /api/gerber/render}, answered with a
+     * binary {@link WebGLSceneExporter} scene for {@code delta-gerber-gl.js} instead of SVG.
+     */
+    static class SceneHandler implements HttpHandler {
+        private static final Logger log = LoggerFactory.getLogger(SceneHandler.class);
+
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            if (!"POST".equals(exchange.getRequestMethod())) {
+                sendResponse(exchange, 405, "text/plain", "Method Not Allowed");
+                return;
+            }
+            try {
+                byte[] scene = renderToScene(exchange.getRequestBody().readAllBytes());
+                exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
+                exchange.sendResponseHeaders(200, scene.length);
+                try (OutputStream os = exchange.getResponseBody()) { os.write(scene); }
+            } catch (Exception e) {
+                log.error("Error building scene", e);
+                sendResponse(exchange, 500, "application/json",
+                    "{\"error\":" + escapeJson(e.getMessage()) + "}");
+            }
+        }
+
+        /** Parse a viewer request body and pack it as a WebGL scene. */
+        static byte[] renderToScene(byte[] body) {
+            long start = System.currentTimeMillis();
+            RenderHandler.ParsedSet parsed = RenderHandler.parseSet(body);
+            byte[] scene = new WebGLSceneExporter().export(parsed.layers());
+            log.info("Scene: {} layers, {} bytes in {}ms", parsed.layers().size(), scene.length,
+                System.currentTimeMillis() - start);
+            return scene;
         }
     }
 
@@ -152,8 +209,185 @@ public class GerberViewerServer {
          * endpoint — without reimplementing the flow and drifting from it.
          */
         static String renderToJson(byte[] body) {
+            Map<String, String> options = optionsOf(body);
+            if ("only".equals(options.get("analysis"))) {
+                return analysisToJson(body);
+            }
+            return renderToJson(body, "webgl".equals(options.get("renderer")),
+                !"later".equals(options.get("analysis")));
+        }
+
+        /**
+         * What the page asked for beyond its files: a last line {@code OPTIONS\tname=value\t…} after
+         * them. It travels in the body rather than the query so that a host which only forwards the
+         * body to {@link #renderToJson(byte[])} — every host there was before the options — gets
+         * them right without knowing about them. A library that predates the line stops reading at
+         * it, which is where the files end anyway.
+         */
+        static Map<String, String> optionsOf(byte[] body) {
+            Map<String, String> options = new HashMap<>();
+            int pos = 0;
+            while (pos < body.length) {
+                int lineEnd = indexOf(body, (byte) '\n', pos);
+                if (lineEnd < 0) break;
+                String[] parts = new String(body, pos, lineEnd - pos, StandardCharsets.UTF_8).split("\t");
+                if (parts[0].equals("OPTIONS")) {
+                    for (int i = 1; i < parts.length; i++) {
+                        int eq = parts[i].indexOf('=');
+                        if (eq > 0) options.put(parts[i].substring(0, eq), parts[i].substring(eq + 1));
+                    }
+                    break;
+                }
+                if (!parts[0].equals("FILE") || parts.length < 5) break;
+                pos = lineEnd + 1 + Integer.parseInt(parts[4]);
+                if (pos < body.length && body[pos] == '\n') pos++;
+            }
+            return options;
+        }
+
+        /** The board analysis alone, as {@code {"pcbInfo": …}}. */
+        static String analysisToJson(byte[] body) {
+            long start = System.currentTimeMillis();
+            ParsedSet parsed = parseSet(body);
+            StringBuilder json = new StringBuilder();
+            appendPcbInfo(json, parsed.layers(), parsed.classifications());
+            log.info("Analysis: {} layers in {}ms", parsed.layers().size(), System.currentTimeMillis() - start);
+            return "{" + json.substring(1) + "}";       // without the comma it leads with
+        }
+
+        /**
+         * As {@link #renderToJson(byte[])}; with {@code webgl} the drawing comes as one base64
+         * {@code scene} (see {@link WebGLSceneExporter}) and no SVG is built, which is most of the
+         * work and most of the response. {@code realisticTop}/{@code realisticBottom} then say
+         * which realistic views the set can show, where the SVG answer has them null or not.
+         */
+        static String renderToJson(byte[] body, boolean webgl) {
+            return renderToJson(body, webgl, true);
+        }
+
+        /**
+         * As {@link #renderToJson(byte[], boolean)}; without {@code analyse} the answer has no
+         * {@code pcbInfo}, which on a dense board takes far longer than the drawing.
+         */
+        static String renderToJson(byte[] body, boolean webgl, boolean analyse) {
             long startTime = System.currentTimeMillis();
             log.info("Rendering request body: {} bytes", body.length);
+            ParsedSet parsed = parseSet(body);
+            long parsedAt = System.currentTimeMillis();
+            List<MultiLayerSVGRenderer.Layer> layers = parsed.layers();
+            List<LayerMeta> layerMetas = parsed.metas();
+            List<ComponentPlacement> allComponents = parsed.components();
+            Map<String, LayerClassification> classifications = parsed.classifications();
+            List<FileWarnings> allWarnings = new ArrayList<>();
+
+            log.info("Rendering {} layers as {}...", layers.size(), webgl ? "a WebGL scene" : "SVG");
+            StringBuilder drawing = new StringBuilder();
+            if (webgl) {
+                drawing.append("\"scene\":\"")
+                    .append(Base64.getEncoder().encodeToString(new WebGLSceneExporter().export(layers)))
+                    .append("\",\"realisticTop\":").append(realisticSideLayers(layers, true) != null)
+                    .append(",\"realisticBottom\":").append(realisticSideLayers(layers, false) != null);
+            } else {
+                String realisticTop = renderRealisticSide(layers, true);
+                String realisticBottom = renderRealisticSide(layers, false);
+                drawing.append("\"svg\":").append(escapeJson(new MultiLayerSVGRenderer().render(layers)))
+                    .append(",\"realisticTopSvg\":").append(escapeJson(realisticTop))
+                    .append(",\"realisticBottomSvg\":").append(escapeJson(realisticBottom));
+            }
+
+            long drawnAt = System.currentTimeMillis();
+
+            // Collect warnings from the final layer documents — parse-time anomalies plus any
+            // drill re-alignment explanation recorded above.
+            for (MultiLayerSVGRenderer.Layer layer : layers) {
+                List<String> w = layer.isDrill() ? layer.getDrillDoc().getWarnings()
+                    : layer.isGerber() ? layer.getGerberDoc().getWarnings() : null;
+                if (w != null && !w.isEmpty()) {
+                    allWarnings.add(new FileWarnings(layer.getName(), new ArrayList<>(w)));
+                }
+            }
+
+            // Build JSON response
+            StringBuilder json = new StringBuilder();
+            json.append("{\"layers\":[");
+            boolean first = true;
+            for (LayerMeta m : layerMetas) {
+                if (!first) json.append(",");
+                first = false;
+                json.append("{\"name\":").append(escapeJson(m.name));
+                json.append(",\"id\":").append(escapeJson(m.id));
+                json.append(",\"color\":").append(escapeJson(m.color));
+                json.append(",\"type\":").append(escapeJson(m.type));
+                json.append(",\"layerType\":").append(escapeJson(m.layerType));
+                json.append(",\"layerNumber\":").append(m.layerNumber);
+                json.append("}");
+            }
+            json.append("],").append(drawing);
+
+            // Component placement data from PnP files
+            json.append(",\"components\":[");
+            boolean firstComp = true;
+            for (ComponentPlacement c : allComponents) {
+                if (!firstComp) json.append(",");
+                firstComp = false;
+                json.append("{\"refdes\":").append(escapeJson(c.getRefdes()));
+                json.append(",\"value\":").append(escapeJson(c.getValue()));
+                json.append(",\"footprint\":").append(escapeJson(c.getFootprint()));
+                json.append(",\"mountType\":").append(escapeJson(c.getMountType()));
+                json.append(",\"x\":").append(String.format(java.util.Locale.US, "%.4f", c.getX()));
+                json.append(",\"y\":").append(String.format(java.util.Locale.US, "%.4f", c.getY()));
+                json.append(",\"rotation\":").append(String.format(java.util.Locale.US, "%.2f", c.getRotation()));
+                json.append(",\"side\":").append(escapeJson(c.getSide()));
+                json.append("}");
+            }
+            json.append("]");
+
+            // Per-file parser warnings (truncated blocks, undefined apertures, bad
+            // coordinates, …). The viewer surfaces these in a dedicated tab.
+            json.append(",\"warnings\":[");
+            boolean firstW = true;
+            for (FileWarnings fw : allWarnings) {
+                if (!firstW) json.append(",");
+                firstW = false;
+                json.append("{\"file\":").append(escapeJson(fw.file));
+                json.append(",\"messages\":[");
+                boolean firstM = true;
+                for (String m : fw.messages) {
+                    if (!firstM) json.append(",");
+                    firstM = false;
+                    json.append(escapeJson(m));
+                }
+                json.append("]}");
+            }
+            json.append("]");
+
+            // Everything the library derives about the board itself. Measured from the
+            // documents already parsed above — a viewer that renders a set has no business
+            // parsing it a second time to describe it.
+            if (analyse) {
+                appendPcbInfo(json, layers, classifications);
+            }
+
+            json.append("}");
+
+            long elapsed = System.currentTimeMillis() - startTime;
+            log.info("Render complete: {} layers in {}ms (parse {}, draw {}, analyse {})", layerMetas.size(),
+                elapsed, parsedAt - startTime, drawnAt - parsedAt, elapsed - (drawnAt - startTime));
+
+            return json.toString();
+        }
+
+        /** The layers, their metadata and components, as parsed and classified from a request body. */
+        record ParsedSet(List<MultiLayerSVGRenderer.Layer> layers, List<LayerMeta> metas,
+                         List<ComponentPlacement> components,
+                         Map<String, LayerClassification> classifications) {
+        }
+
+        /**
+         * Parse and classify a viewer request body. Shared by the SVG ({@link #renderToJson}) and
+         * WebGL ({@code /api/gerber/scene}) endpoints so both see the same layers.
+         */
+        static ParsedSet parseSet(byte[] body) {
 
             GerberParser gerberParser = new GerberParser();
             ExcellonParser drillParser = new ExcellonParser();
@@ -161,7 +395,6 @@ public class GerberViewerServer {
             List<MultiLayerSVGRenderer.Layer> layers = new ArrayList<>();
             List<LayerMeta> layerMetas = new ArrayList<>();
             List<ComponentPlacement> allComponents = new ArrayList<>();
-            List<FileWarnings> allWarnings = new ArrayList<>();
             // What each file is, by name. The client's layer type wins — the user can correct it
             // in the dropdown, and a corrected outline changes how every copper layer is measured.
             Map<String, LayerClassification> classifications = new LinkedHashMap<>();
@@ -193,6 +426,9 @@ public class GerberViewerServer {
                 if (pos < body.length && body[pos] == '\n') pos++;
 
                 log.debug("File: {} type={} layerType={} size={}", name, fileType, layerTypeStr, contentLength);
+
+                // A drawing packed with the Gerbers, not a layer; megabytes of it parse to nothing.
+                if (content.startsWith("%PDF")) continue;
 
                 try {
                     MultiLayerSVGRenderer.Layer layer = null;
@@ -262,93 +498,7 @@ public class GerberViewerServer {
             // server re-detects on every request (cheap, deterministic) so the client never has
             // to track or echo offsets.
             layers = MultiLayerSVGRenderer.alignDrillLayers(layers);
-
-            // Render all SVGs
-            log.info("Rendering {} layers...", layers.size());
-            MultiLayerSVGRenderer renderer = new MultiLayerSVGRenderer();
-            String svg = renderer.render(layers);
-            String realisticTop = renderRealisticSide(layers, true);
-            String realisticBottom = renderRealisticSide(layers, false);
-
-            // Collect warnings from the final layer documents — parse-time anomalies plus any
-            // drill re-alignment explanation recorded above.
-            for (MultiLayerSVGRenderer.Layer layer : layers) {
-                List<String> w = layer.isDrill() ? layer.getDrillDoc().getWarnings()
-                    : layer.isGerber() ? layer.getGerberDoc().getWarnings() : null;
-                if (w != null && !w.isEmpty()) {
-                    allWarnings.add(new FileWarnings(layer.getName(), new ArrayList<>(w)));
-                }
-            }
-
-            // Build JSON response
-            StringBuilder json = new StringBuilder();
-            json.append("{\"layers\":[");
-            boolean first = true;
-            for (LayerMeta m : layerMetas) {
-                if (!first) json.append(",");
-                first = false;
-                json.append("{\"name\":").append(escapeJson(m.name));
-                json.append(",\"id\":").append(escapeJson(m.id));
-                json.append(",\"color\":").append(escapeJson(m.color));
-                json.append(",\"type\":").append(escapeJson(m.type));
-                json.append(",\"layerType\":").append(escapeJson(m.layerType));
-                json.append(",\"layerNumber\":").append(m.layerNumber);
-                json.append("}");
-            }
-            json.append("],\"svg\":").append(escapeJson(svg));
-            json.append(",\"realisticTopSvg\":");
-            json.append(realisticTop != null ? escapeJson(realisticTop) : "null");
-            json.append(",\"realisticBottomSvg\":");
-            json.append(realisticBottom != null ? escapeJson(realisticBottom) : "null");
-
-            // Component placement data from PnP files
-            json.append(",\"components\":[");
-            boolean firstComp = true;
-            for (ComponentPlacement c : allComponents) {
-                if (!firstComp) json.append(",");
-                firstComp = false;
-                json.append("{\"refdes\":").append(escapeJson(c.getRefdes()));
-                json.append(",\"value\":").append(escapeJson(c.getValue()));
-                json.append(",\"footprint\":").append(escapeJson(c.getFootprint()));
-                json.append(",\"mountType\":").append(escapeJson(c.getMountType()));
-                json.append(",\"x\":").append(String.format(java.util.Locale.US, "%.4f", c.getX()));
-                json.append(",\"y\":").append(String.format(java.util.Locale.US, "%.4f", c.getY()));
-                json.append(",\"rotation\":").append(String.format(java.util.Locale.US, "%.2f", c.getRotation()));
-                json.append(",\"side\":").append(escapeJson(c.getSide()));
-                json.append("}");
-            }
-            json.append("]");
-
-            // Per-file parser warnings (truncated blocks, undefined apertures, bad
-            // coordinates, …). The viewer surfaces these in a dedicated tab.
-            json.append(",\"warnings\":[");
-            boolean firstW = true;
-            for (FileWarnings fw : allWarnings) {
-                if (!firstW) json.append(",");
-                firstW = false;
-                json.append("{\"file\":").append(escapeJson(fw.file));
-                json.append(",\"messages\":[");
-                boolean firstM = true;
-                for (String m : fw.messages) {
-                    if (!firstM) json.append(",");
-                    firstM = false;
-                    json.append(escapeJson(m));
-                }
-                json.append("]}");
-            }
-            json.append("]");
-
-            // Everything the library derives about the board itself. Measured from the
-            // documents already parsed above — a viewer that renders a set has no business
-            // parsing it a second time to describe it.
-            appendPcbInfo(json, layers, classifications);
-
-            json.append("}");
-
-            long elapsed = System.currentTimeMillis() - startTime;
-            log.info("Render complete: {} layers in {}ms", layerMetas.size(), elapsed);
-
-            return json.toString();
+            return new ParsedSet(layers, layerMetas, allComponents, classifications);
         }
 
         /** Layer type the client sends when it has no opinion and the library should classify. */
@@ -827,7 +977,7 @@ public class GerberViewerServer {
             return value == null ? null : value.name();
         }
 
-        private static class LayerMeta {
+        static class LayerMeta {
             final String name, id, color, type, layerType;
             final Integer layerNumber;
             LayerMeta(String name, String id, String color, String type, String layerType, Integer layerNumber) {
@@ -1043,6 +1193,36 @@ public class GerberViewerServer {
         return RenderHandler.renderToJson(body);
     }
 
+    /**
+     * As {@link #renderToJson(byte[])}, drawing as a WebGL scene when {@code webgl} — what the
+     * viewer page asks for with {@code ?renderer=webgl}. A host that ignores that parameter and
+     * answers with SVG still works: the page draws whichever it is given.
+     *
+     * @see RenderHandler#renderToJson(byte[], boolean)
+     */
+    public static String renderToJson(byte[] body, boolean webgl) {
+        return RenderHandler.renderToJson(body, webgl);
+    }
+
+    /**
+     * As {@link #renderToJson(byte[], boolean)}, leaving out {@code pcbInfo} when {@code analyse} is
+     * false; {@link #analysisToJson} is that part alone. The viewer page needs neither called for it:
+     * it says what it wants in the body, and {@link #renderToJson(byte[])} reads it there.
+     */
+    public static String renderToJson(byte[] body, boolean webgl, boolean analyse) {
+        return RenderHandler.renderToJson(body, webgl, analyse);
+    }
+
+    /** The board analysis alone, as {@code {"pcbInfo": …}}. */
+    public static String analysisToJson(byte[] body) {
+        return RenderHandler.analysisToJson(body);
+    }
+
+    /** The viewer request body as a bare binary scene, for a page that only draws. */
+    public static byte[] renderToScene(byte[] body) {
+        return SceneHandler.renderToScene(body);
+    }
+
     /** @see ThumbnailHandler#renderThumbnailPng(byte[], String, int, int, String, String) */
     public static byte[] renderThumbnailPng(byte[] body, String side, int width, int height,
                                             String soldermask, String silkscreen) {
@@ -1157,30 +1337,8 @@ public class GerberViewerServer {
     public static String renderRealisticSide(List<MultiLayerSVGRenderer.Layer> allLayers, boolean topSide,
                                              SoldermaskColor soldermask, SilkscreenColor silkscreen) {
         try {
-            List<MultiLayerSVGRenderer.Layer> sideLayers = new ArrayList<>();
-            for (MultiLayerSVGRenderer.Layer layer : allLayers) {
-                LayerType lt = layer.getLayerType();
-                if (lt == LayerType.OUTLINE) {
-                    sideLayers.add(layer);
-                } else if (topSide && (lt == LayerType.COPPER_TOP || lt == LayerType.SOLDERMASK_TOP
-                        || lt == LayerType.SILKSCREEN_TOP || lt == LayerType.PASTE_TOP)) {
-                    sideLayers.add(layer);
-                } else if (!topSide && (lt == LayerType.COPPER_BOTTOM || lt == LayerType.SOLDERMASK_BOTTOM
-                        || lt == LayerType.SILKSCREEN_BOTTOM || lt == LayerType.PASTE_BOTTOM)) {
-                    sideLayers.add(layer);
-                } else if (lt == LayerType.DRILL || lt == LayerType.DRILL_PLATED
-                        || lt == LayerType.DRILL_NON_PLATED) {
-                    sideLayers.add(layer);
-                }
-            }
-            // A realistic view needs a board outline. Prefer a real profile (OUTLINE) layer,
-            // but MultiLayerSVGRenderer.renderRealistic can also derive the edge from copper,
-            // so a copper-bearing side qualifies too. Mirror the PNG path's gate
-            // (MultiLayerSVGRenderer.filterForSide) so the tabs/PNG light up in the same cases.
-            LayerType copperType = topSide ? LayerType.COPPER_TOP : LayerType.COPPER_BOTTOM;
-            boolean hasOutline = sideLayers.stream().anyMatch(l -> l.getLayerType() == LayerType.OUTLINE);
-            boolean hasCopper = sideLayers.stream().anyMatch(l -> l.getLayerType() == copperType);
-            if ((!hasOutline && !hasCopper) || sideLayers.size() < 2) return null;
+            List<MultiLayerSVGRenderer.Layer> sideLayers = realisticSideLayers(allLayers, topSide);
+            if (sideLayers == null) return null;
 
             // This SVG is inlined in a page and panned and zoomed there, so it is written the
             // way a browser draws cheaply; the viewer's hooks are the same either way.
@@ -1193,6 +1351,36 @@ public class GerberViewerServer {
                 .warn("Failed to render realistic {} side: {}", topSide ? "top" : "bottom", e.getMessage());
             return null;
         }
+    }
+
+    /** What one side's realistic view is made of, or null when the set cannot show that side. */
+    static List<MultiLayerSVGRenderer.Layer> realisticSideLayers(
+            List<MultiLayerSVGRenderer.Layer> allLayers, boolean topSide) {
+        List<MultiLayerSVGRenderer.Layer> sideLayers = new ArrayList<>();
+        for (MultiLayerSVGRenderer.Layer layer : allLayers) {
+            LayerType lt = layer.getLayerType();
+            if (lt == LayerType.OUTLINE) {
+                sideLayers.add(layer);
+            } else if (topSide && (lt == LayerType.COPPER_TOP || lt == LayerType.SOLDERMASK_TOP
+                    || lt == LayerType.SILKSCREEN_TOP || lt == LayerType.PASTE_TOP)) {
+                sideLayers.add(layer);
+            } else if (!topSide && (lt == LayerType.COPPER_BOTTOM || lt == LayerType.SOLDERMASK_BOTTOM
+                    || lt == LayerType.SILKSCREEN_BOTTOM || lt == LayerType.PASTE_BOTTOM)) {
+                sideLayers.add(layer);
+            } else if (lt == LayerType.DRILL || lt == LayerType.DRILL_PLATED
+                    || lt == LayerType.DRILL_NON_PLATED) {
+                sideLayers.add(layer);
+            }
+        }
+        // A realistic view needs a board outline. Prefer a real profile (OUTLINE) layer,
+        // but MultiLayerSVGRenderer.renderRealistic can also derive the edge from copper,
+        // so a copper-bearing side qualifies too. Mirror the PNG path's gate
+        // (MultiLayerSVGRenderer.filterForSide) so the tabs/PNG light up in the same cases.
+        LayerType copperType = topSide ? LayerType.COPPER_TOP : LayerType.COPPER_BOTTOM;
+        boolean hasOutline = sideLayers.stream().anyMatch(l -> l.getLayerType() == LayerType.OUTLINE);
+        boolean hasCopper = sideLayers.stream().anyMatch(l -> l.getLayerType() == copperType);
+        if ((!hasOutline && !hasCopper) || sideLayers.size() < 2) return null;
+        return sideLayers;
     }
 
     static void sendResponse(HttpExchange exchange, int status, String contentType, String body)
@@ -1232,6 +1420,14 @@ public class GerberViewerServer {
 
     /** Placeholder the viewer's HTML carries where the running version belongs. */
     private static final String VERSION_PLACEHOLDER = "__APP_VERSION__";
+    /** Where the page carries the WebGL module, so a host serves one document and no asset beside it. */
+    private static final String GL_MODULE_PLACEHOLDER = "__GL_MODULE__";
+
+    private static String glModule() throws IOException {
+        try (InputStream is = GerberViewerServer.class.getResourceAsStream("/web/delta-gerber-gl.js")) {
+            return is == null ? "" : new String(is.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
 
     private static final String VERSION = readVersion();
 
@@ -1263,7 +1459,8 @@ public class GerberViewerServer {
         try (InputStream is = GerberViewerServer.class.getResourceAsStream("/web/index.html")) {
             if (is != null) {
                 indexHtmlCache = new String(is.readAllBytes(), StandardCharsets.UTF_8)
-                    .replace(VERSION_PLACEHOLDER, VERSION == null ? "" : VERSION);
+                    .replace(VERSION_PLACEHOLDER, VERSION == null ? "" : VERSION)
+                    .replace(GL_MODULE_PLACEHOLDER, glModule());
                 return indexHtmlCache;
             }
         } catch (IOException e) {
